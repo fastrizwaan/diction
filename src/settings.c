@@ -1023,6 +1023,8 @@ AppSettings* settings_load(void) {
     settings->scan_popup_delay_ms = 500;
     settings->scan_modifier_key = g_strdup("none");
     settings->global_shortcut = g_strdup("");
+    settings->wiki_enabled = TRUE;
+    settings->wiki_on_top = FALSE;
     settings->fts_enabled = FALSE;
     settings->max_indexer_threads = 1;
     g_mutex_init(&settings->mutex);
@@ -1131,6 +1133,8 @@ AppSettings* settings_load(void) {
         g_free(settings->global_shortcut);
         settings->global_shortcut = g_strdup(global_shortcut);
     }
+    settings->wiki_enabled = json_object_get_boolean_member_with_default(obj, "wiki_enabled", settings->wiki_enabled);
+    settings->wiki_on_top = json_object_get_boolean_member_with_default(obj, "wiki_on_top", settings->wiki_on_top);
     if (json_object_has_member(obj, "fts_enabled"))
         settings->fts_enabled = json_object_get_boolean_member(obj, "fts_enabled");
     if (json_object_has_member(obj, "max_indexer_threads")) {
@@ -1358,6 +1362,8 @@ void settings_save(AppSettings *settings) {
         settings->scan_modifier_key ? settings->scan_modifier_key : "none");
     json_object_set_string_member(root, "global_shortcut",
         settings->global_shortcut ? settings->global_shortcut : "");
+    json_object_set_boolean_member(root, "wiki_enabled", settings->wiki_enabled);
+    json_object_set_boolean_member(root, "wiki_on_top", settings->wiki_on_top);
     json_object_set_boolean_member(root, "fts_enabled", settings->fts_enabled);
     json_object_set_int_member(root, "max_indexer_threads", settings->max_indexer_threads);
 

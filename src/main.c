@@ -1702,7 +1702,10 @@ static gboolean dict_entry_in_scope(DictEntry *entry, const char *scope_id) {
         return FALSE;
     }
     if (scope_id && g_strcmp0(entry->dict_id, scope_id) == 0) {
-        return TRUE;
+        return TRUE; /* picked explicitly, so the Wikipedia toggle does not apply */
+    }
+    if (entry->format == DICT_FORMAT_WIKI && app_settings && !app_settings->wiki_enabled) {
+        return FALSE;
     }
     if (!scope_id || g_strcmp0(scope_id, "all") == 0 || !app_settings) {
         return TRUE;
@@ -3585,9 +3588,17 @@ typedef struct {
     char *display_hw;
 } ExactMatch;
 
-static int compare_exact_match_items(gconstpointer a, gconstpointer b) {
+static int compare_exact_match_items(gconstpointer a, gconstpointer b, gpointer user_data) {
+    gboolean wiki_on_top = GPOINTER_TO_INT(user_data);
     const ExactMatch *ma = *(const ExactMatch **)a;
     const ExactMatch *mb = *(const ExactMatch **)b;
+
+    gboolean a_wiki = ma->dict->format == DICT_FORMAT_WIKI;
+    gboolean b_wiki = mb->dict->format == DICT_FORMAT_WIKI;
+    if (a_wiki != b_wiki) {
+        return (a_wiki == wiki_on_top) ? -1 : 1;
+    }
+
     int cmp = g_strcmp0(ma->clean_hw, mb->clean_hw);
     if (cmp != 0) return cmp;
     
@@ -3693,7 +3704,8 @@ static int append_exact_matches_html(GString *html_res, const char *query, const
         return 0;
     }
 
-    g_ptr_array_sort(matches, compare_exact_match_items);
+    g_ptr_array_sort_with_data(matches, compare_exact_match_items,
+        GINT_TO_POINTER(app_settings && app_settings->wiki_on_top));
 
     DictEntry *current_dict = NULL;
 
@@ -4935,8 +4947,13 @@ static void quit_from_tray(void) {
     }
 }
 
+static GSimpleAction *wikipedia_action = NULL;
+
 static void refresh_dictionaries_ui(void *user_data) {
     (void)user_data;
+    if (wikipedia_action && app_settings) {
+        g_simple_action_set_state(wikipedia_action, g_variant_new_boolean(app_settings->wiki_enabled));
+    }
     populate_dict_sidebar();
     populate_history_sidebar();
     populate_favorites_sidebar();
@@ -5054,6 +5071,14 @@ static void adjust_current_web_view_zoom(double delta) {
     }
 
     set_current_web_view_zoom(webkit_web_view_get_zoom_level(wv) + delta);
+}
+
+static void on_wikipedia_change_state(GSimpleAction *action, GVariant *state, gpointer user_data) {
+    (void)action; (void)user_data;
+    if (!app_settings) return;
+    app_settings->wiki_enabled = g_variant_get_boolean(state);
+    settings_save(app_settings);
+    refresh_dictionaries_ui(NULL); /* also updates the action state */
 }
 
 static void on_zoom_in_action(GSimpleAction *action, GVariant *parameter, gpointer user_data) {
@@ -6435,6 +6460,7 @@ static void create_main_window(GtkApplication *app) {
     g_menu_append(menu, "Preferences", "app.settings");
     GMenu *view_menu = g_menu_new();
     g_menu_append(view_menu, "Show/Hide Sidebar", "app.toggle-sidebar");
+    g_menu_append(view_menu, "Show Wikipedia Results", "app.wikipedia");
     g_menu_append(view_menu, "Zoom In", "app.zoom-in");
     g_menu_append(view_menu, "Zoom Out", "app.zoom-out");
     g_menu_append(view_menu, "Reset Zoom", "app.zoom-reset");
@@ -6448,6 +6474,19 @@ static void create_main_window(GtkApplication *app) {
     gtk_menu_button_set_menu_model(GTK_MENU_BUTTON(content_settings_btn), G_MENU_MODEL(menu));
     g_object_unref(menu);
     adw_header_bar_pack_end(ADW_HEADER_BAR(content_header), content_settings_btn);
+
+    GtkWidget *wikipedia_btn = gtk_toggle_button_new();
+    gtk_button_set_icon_name(GTK_BUTTON(wikipedia_btn), "wikipedia-symbolic");
+    gtk_widget_add_css_class(wikipedia_btn, "flat");
+    gtk_widget_set_tooltip_text(wikipedia_btn, "Show Wikipedia results");
+    gtk_actionable_set_action_name(GTK_ACTIONABLE(wikipedia_btn), "app.wikipedia");
+    adw_header_bar_pack_end(ADW_HEADER_BAR(content_header), wikipedia_btn);
+
+    /* No room for it in a narrow window; the View menu still has it. */
+    GValue hidden_val = G_VALUE_INIT;
+    g_value_init(&hidden_val, G_TYPE_BOOLEAN);
+    adw_breakpoint_add_setter(breakpoint, G_OBJECT(wikipedia_btn), "visible", &hidden_val);
+    g_value_unset(&hidden_val);
 
     /* WebKit Tabs */
     tab_view = ADW_TAB_VIEW(adw_tab_view_new());
@@ -6486,6 +6525,11 @@ static void create_main_window(GtkApplication *app) {
     full_text_search_toggle_action = g_simple_action_new("full-text-search", NULL);
     g_signal_connect(full_text_search_toggle_action, "activate", G_CALLBACK(on_full_text_search_action), NULL);
     g_action_map_add_action(G_ACTION_MAP(app), G_ACTION(full_text_search_toggle_action));
+
+    wikipedia_action = g_simple_action_new_stateful("wikipedia", NULL,
+        g_variant_new_boolean(!app_settings || app_settings->wiki_enabled));
+    g_signal_connect(wikipedia_action, "change-state", G_CALLBACK(on_wikipedia_change_state), NULL);
+    g_action_map_add_action(G_ACTION_MAP(app), G_ACTION(wikipedia_action));
 
     GSimpleAction *zoom_in_action = g_simple_action_new("zoom-in", NULL);
     g_signal_connect(zoom_in_action, "activate", G_CALLBACK(on_zoom_in_action), NULL);

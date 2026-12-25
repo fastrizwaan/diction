@@ -43,6 +43,8 @@ typedef struct {
     int      scan_popup_delay_ms; // Debounce delay (default 500)
     char    *scan_modifier_key;   // "none", "ctrl", "alt", "meta"
     char    *global_shortcut;     // Shortcut key string (e.g. "<Ctrl>F12")
+    gboolean wiki_enabled;        // Include online wiki (Wikipedia) results
+    gboolean wiki_on_top;         // Show wiki results above dictionaries instead of below
     gboolean fts_enabled;         // Enable persistent SQLite FTS index
     int      max_indexer_threads; // Max threads for parallel dictionary indexing
     GMutex   mutex;

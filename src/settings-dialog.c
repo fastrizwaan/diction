@@ -2403,6 +2403,22 @@ static void on_scan_modifier_row_changed(AdwComboRow *row, GParamSpec *pspec, Se
     }
 }
 
+static void on_wiki_enabled_changed(AdwSwitchRow *row, GParamSpec *pspec, SettingsDialogData *data) {
+    (void)pspec;
+    data->settings->wiki_enabled = adw_switch_row_get_active(row);
+    settings_save(data->settings);
+    if (data->soft_reload_callback)
+        data->soft_reload_callback(data->user_data);
+}
+
+static void on_wiki_position_changed(AdwComboRow *row, GParamSpec *pspec, SettingsDialogData *data) {
+    (void)pspec;
+    data->settings->wiki_on_top = adw_combo_row_get_selected(row) == 1;
+    settings_save(data->settings);
+    if (data->soft_reload_callback)
+        data->soft_reload_callback(data->user_data);
+}
+
 static void on_render_style_row_changed(AdwComboRow *row, GParamSpec *pspec, SettingsDialogData *data) {
     (void)pspec;
     const char *styles[] = {"diction", "python", "goldendict-ng", "slate-card", "paper"};
@@ -2637,6 +2653,29 @@ GtkWidget* settings_dialog_new(GtkWindow *parent, AppSettings *settings,
     adw_combo_row_set_selected(render_style_row, render_style_idx);
     g_signal_connect(render_style_row, "notify::selected", G_CALLBACK(on_render_style_row_changed), data);
     adw_preferences_group_add(color_theme_group, GTK_WIDGET(render_style_row));
+
+    /* Wikipedia group */
+    AdwPreferencesGroup *wiki_group = ADW_PREFERENCES_GROUP(adw_preferences_group_new());
+    adw_preferences_group_set_title(wiki_group, "Wikipedia");
+    adw_preferences_page_add(appearance_page, wiki_group);
+
+    AdwSwitchRow *wiki_row = ADW_SWITCH_ROW(adw_switch_row_new());
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(wiki_row), "Show Wikipedia Results");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(wiki_row), "Looks up each word online");
+    adw_switch_row_set_active(wiki_row, settings->wiki_enabled);
+    g_signal_connect(wiki_row, "notify::active", G_CALLBACK(on_wiki_enabled_changed), data);
+    adw_preferences_group_add(wiki_group, GTK_WIDGET(wiki_row));
+
+    AdwComboRow *wiki_position_row = ADW_COMBO_ROW(adw_combo_row_new());
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(wiki_position_row), "Position in Results");
+    GtkStringList *wiki_position_model = gtk_string_list_new((const char *[]){
+        "Below dictionaries", "Above dictionaries", NULL});
+    adw_combo_row_set_model(wiki_position_row, G_LIST_MODEL(wiki_position_model));
+    g_object_unref(wiki_position_model);
+    adw_combo_row_set_selected(wiki_position_row, settings->wiki_on_top ? 1 : 0);
+    g_object_bind_property(wiki_row, "active", wiki_position_row, "sensitive", G_BINDING_SYNC_CREATE);
+    g_signal_connect(wiki_position_row, "notify::selected", G_CALLBACK(on_wiki_position_changed), data);
+    adw_preferences_group_add(wiki_group, GTK_WIDGET(wiki_position_row));
 
     /* Font group */
     AdwPreferencesGroup *font_group = ADW_PREFERENCES_GROUP(adw_preferences_group_new());

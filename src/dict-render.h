@@ -63,4 +63,8 @@ void dict_render_get_theme_palette(const char *theme_name, int dark_mode, dsl_th
 void lighten_hex_color(char *output, const char *hex, size_t output_size);
 void darken_hex_color(char *output, const char *hex, size_t output_size, double factor);
 
+/* dict-stardict-render.c */
+void append_html_escaped_text(GString *article, const char *s, size_t n);
+gboolean append_stardict_article(GString *article, const unsigned char *data, size_t size, const char *sametypesequence);
+
 #endif // DICT_RENDER_H

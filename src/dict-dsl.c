@@ -358,15 +358,7 @@ DictMmap* dict_mmap_open(const char *path, volatile gint *cancel_flag, gint expe
     if (g_str_has_suffix(path, ".dz")) {
         dict->source_dz = dictzip_open(path);
     } else {
-        dict->source_fd = open(path, O_RDONLY);
-        if (dict->source_fd >= 0) {
-            struct stat s_st;
-            fstat(dict->source_fd, &s_st);
-            dict->source_size = s_st.st_size;
-            dict->source_mmap = mmap(NULL, dict->source_size, PROT_READ, MAP_SHARED, dict->source_fd, 0);
-            close(dict->source_fd);
-            dict->source_fd = -1;
-        }
+        dict_mmap_map_source(dict, path);
     }
 
     if (!dict->name) {

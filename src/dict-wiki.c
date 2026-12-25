@@ -4,7 +4,18 @@
 #include <string.h>
 #include <glib.h>
 
-char* wiki_http_get(const char *url, GError **error) {
+/* The API omits members on errors and missing pages, so look before reading. */
+static JsonObject *json_child_object(JsonObject *obj, const char *name) {
+    JsonNode *node = obj ? json_object_get_member(obj, name) : NULL;
+    return node && JSON_NODE_HOLDS_OBJECT(node) ? json_node_get_object(node) : NULL;
+}
+
+static JsonArray *json_child_array(JsonObject *obj, const char *name) {
+    JsonNode *node = obj ? json_object_get_member(obj, name) : NULL;
+    return node && JSON_NODE_HOLDS_ARRAY(node) ? json_node_get_array(node) : NULL;
+}
+
+static char* wiki_http_get(const char *url, GError **error) {
     SoupSession *session = soup_session_new();
     soup_session_set_user_agent(session, "Diction/0.1.0 (https://github.com/fastrizwaan/diction)");
 
@@ -99,11 +110,11 @@ GList* wiki_prefix_search(DictMmap *dict, const char *prefix, GError **error) {
     JsonParser *parser = json_parser_new();
     if (json_parser_load_from_data(parser, response, -1, NULL)) {
         JsonNode *root = json_parser_get_root(parser);
-        if (JSON_NODE_HOLDS_OBJECT(root)) {
+        if (root && JSON_NODE_HOLDS_OBJECT(root)) {
             JsonObject *root_obj = json_node_get_object(root);
-            JsonObject *query_obj = json_object_get_object_member(root_obj, "query");
+            JsonObject *query_obj = json_child_object(root_obj, "query");
             if (query_obj) {
-                JsonArray *ap_array = json_object_get_array_member(query_obj, "allpages");
+                JsonArray *ap_array = json_child_array(query_obj, "allpages");
                 if (ap_array) {
                     for (guint i = 0; i < json_array_get_length(ap_array); i++) {
                         JsonObject *page_obj = json_array_get_object_element(ap_array, i);
@@ -199,13 +210,13 @@ char* wiki_fetch_article(DictMmap *dict, const char *query, GError **error) {
     JsonParser *parser = json_parser_new();
     if (json_parser_load_from_data(parser, response, -1, NULL)) {
         JsonNode *root = json_parser_get_root(parser);
-        if (JSON_NODE_HOLDS_OBJECT(root)) {
+        if (root && JSON_NODE_HOLDS_OBJECT(root)) {
             JsonObject *root_obj = json_node_get_object(root);
-            JsonObject *parse_obj = json_object_get_object_member(root_obj, "parse");
+            JsonObject *parse_obj = json_child_object(root_obj, "parse");
             if (parse_obj) {
-                JsonObject *text_obj = json_object_get_object_member(parse_obj, "text");
+                JsonObject *text_obj = json_child_object(parse_obj, "text");
                 if (text_obj) {
-                    const char *raw_html = json_object_get_string_member(text_obj, "*");
+                    const char *raw_html = json_object_get_string_member_with_default(text_obj, "*", NULL);
                     if (raw_html) {
                         html = wiki_clean_html(dict->wiki_url, raw_html);
                     }

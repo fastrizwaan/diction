@@ -56,6 +56,7 @@ DictMmap* parse_slob_file(const char *path, volatile gint *cancel_flag, gint exp
 DictMmap* parse_xdxf_file(const char *path, volatile gint *cancel_flag, gint expected);
 DictMmap* parse_sdict_file(const char *path, volatile gint *cancel_flag, gint expected);
 DictMmap* parse_zim_file(const char *path, volatile gint *cancel_flag, gint expected);
+DictMmap* parse_dictd_file(const char *index_path, volatile gint *cancel_flag, gint expected);
 DictMmap* parse_wiki_file(const char *path, volatile gint *cancel_flag, gint expected);
 GList* wiki_prefix_search(DictMmap *dict, const char *prefix, GError **error);
 char* wiki_fetch_article(DictMmap *dict, const char *query, GError **error);
@@ -63,7 +64,14 @@ char* wiki_clean_html(const char *base_url, const char *raw_html);
 const char* mdx_get_definition_on_the_fly(DictMmap *dict, const FlatTreeEntry *entry, size_t *out_len, char **out_to_free);
 const char* xdxf_get_definition_on_the_fly(DictMmap *dict, const FlatTreeEntry *entry, size_t *out_len, char **out_to_free);
 void mdx_free_context(void *ctx_ptr);
+void mdx_ensure_context(DictMmap *dict);
+void mdx_ensure_resources(DictMmap *dict);
+char* dsl_prepare_resource_dir(const char *path, ResourceReader **out_reader);
 void dict_mmap_close(DictMmap *dict);
+
+/* mmap a source file read-only into source_mmap/source_size. On failure both
+ * are left cleared, so callers only need to test source_mmap. */
+gboolean dict_mmap_map_source(DictMmap *dict, const char *path);
 
 /* Lazy loading helpers */
 void dict_mmap_ensure_source(DictMmap *dict);

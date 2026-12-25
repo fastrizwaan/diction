@@ -8,6 +8,7 @@
 #include <pango/pangocairo.h>
 #include <adwaita.h>
 #include "json-theme.h"
+#include "app-actions.h"
 
 /* Normalize path strings used as keys in the scanning UI. This ensures the
  * same canonical form is used when creating rows and when progress updates
@@ -64,6 +65,9 @@ typedef struct _SettingsDialogData {
     void (*font_changed_callback)(void *);
     void *font_changed_user_data;
 } SettingsDialogData;
+
+static void show_scan_dialog_for_paths(SettingsDialogData *data, char **paths, int n_paths,
+                                       gboolean call_reload, gboolean is_import);
 
 /* Forward declarations */
 static void update_dir_list(SettingsDialogData *data);
@@ -300,14 +304,12 @@ static void on_add_directory_response(GObject *source, GAsyncResult *result, gpo
             /* Force a directory rescan so that if a parent directory is being added
                after its subdirectories were already added, the parent's other
                subdirectories are discovered (not just the already-known ones). */
-            extern void force_next_dictionary_directory_rescan(void);
             force_next_dictionary_directory_rescan();
 
             /* Show the scan dialog IMMEDIATELY before doing heavy UI work in the main window */
             char **dirs = g_new0(char *, 2);
             dirs[0] = g_strdup(path);
             dirs[1] = NULL;
-            extern void show_scan_dialog_for_paths(SettingsDialogData *data, char **paths, int n_paths, gboolean call_reload, gboolean is_import);
             show_scan_dialog_for_paths(data, dirs, 1, TRUE, FALSE);
 
             /* Update the dir list in preferences */
@@ -412,9 +414,7 @@ static void on_rescan_directories(GtkButton *btn, SettingsDialogData *data) {
         }
     }
     dirs[n] = NULL;
-    extern void force_next_dictionary_directory_rescan(void);
     force_next_dictionary_directory_rescan();
-    extern void show_scan_dialog_for_paths(SettingsDialogData *data, char **paths, int n_paths, gboolean call_reload, gboolean is_import);
     show_scan_dialog_for_paths(data, dirs, n, TRUE, FALSE);
 }
 
@@ -429,9 +429,6 @@ static void on_rescan_directories(GtkButton *btn, SettingsDialogData *data) {
 
 /* Rows between COMMIT cycles during indexing */
 #define FTS_BATCH_SIZE 500
-
-/* Declared in main.c — snapshot of currently loaded dicts for FTS building */
-extern GPtrArray* collect_fts_build_entries(void); /* GPtrArray<DictEntry*>, each ref'd */
 
 typedef struct {
     SettingsDialogData *sdd;
@@ -604,7 +601,6 @@ static gpointer fts_build_worker(gpointer user_data)
             char        *to_free = NULL;
 
             if (ent->d_len > 0) {
-                extern const char* dict_get_definition(struct DictMmap*, const FlatTreeEntry*, size_t*, char**);
                 def = dict_get_definition(dmmap, ent, &dl, &to_free);
             }
 
@@ -1400,7 +1396,7 @@ static gboolean idle_reload_callback(gpointer user_data) {
     return G_SOURCE_REMOVE;
 }
 
-void show_scan_dialog_for_paths(SettingsDialogData *data, char **paths, int n_paths, gboolean call_reload, gboolean is_import) {
+static void show_scan_dialog_for_paths(SettingsDialogData *data, char **paths, int n_paths, gboolean call_reload, gboolean is_import) {
     if (!paths || n_paths == 0 || !settings_dialog_is_active(data)) {
         for (int i = 0; i < n_paths; i++) g_free(paths[i]);
         g_free(paths);
@@ -1543,7 +1539,6 @@ static void on_scan_cancel_clicked(GtkButton *btn, ScanContext *ctx) {
     /* Increment generation to request cancellation */
     if (ctx->call_reload) {
         /* Integrated with main loader: request loader cancellation */
-        extern void request_loader_cancel(void);
         request_loader_cancel();
     } else {
         /* Local scan: bump the context generation to stop thread loop */
@@ -1745,7 +1740,6 @@ static void on_add_dictionary_file_response(GObject *source, GAsyncResult *resul
                 g_free(name);
                 g_object_unref(obj);
             }
-            extern void force_next_dictionary_directory_rescan(void);
             force_next_dictionary_directory_rescan();
             show_scan_dialog_for_paths(data, paths, n, FALSE, FALSE);
         }

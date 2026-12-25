@@ -1887,7 +1887,9 @@ rebuild_cache:
     fseek(fh, 4 + header_text_size + 4 + kbh_size + (is_v2?4:0) + kbi_comp + kb_data_size, SEEK_SET);
 
     unsigned char rbh[64];
-    fread(rbh, 1, num_size * 4, fh);
+    if (fread(rbh, 1, num_size * 4, fh) != (size_t)(num_size * 4)) {
+        memset(rbh, 0, sizeof(rbh)); /* truncated file: no record blocks */
+    }
     const unsigned char *rp = rbh;
     uint64_t nrb = read_num(&rp, num_size);
     read_num(&rp, num_size);

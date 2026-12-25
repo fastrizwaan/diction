@@ -19,6 +19,7 @@
 #include "search-utils.h"
 #include "startup-splash.h"
 #include "tray-icon.h"
+#include "app-actions.h"
 
 static DictEntry *all_dicts = NULL;
 static DictEntry *active_entry = NULL;
@@ -113,6 +114,17 @@ static gboolean dictionary_loading_in_progress = FALSE;
 static gint64 rescan_suppress_until = 0;
 static gboolean startup_random_word_pending = FALSE;
 static gboolean prevent_startup_random_word = FALSE;
+
+/* --search/--scan received before the main window exists (splash still up).
+ * Replayed by finalize_dictionary_loading() once the UI is ready. */
+typedef enum {
+    STARTUP_REQUEST_NONE,
+    STARTUP_REQUEST_SEARCH,
+    STARTUP_REQUEST_SCAN
+} StartupRequest;
+static StartupRequest startup_request = STARTUP_REQUEST_NONE;
+static char *startup_request_word = NULL;
+static void handle_startup_request(StartupRequest request, const char *word);
 
 typedef enum {
     SIDEBAR_ROW_HINT = 0,
@@ -2644,7 +2656,7 @@ static char *resolve_audio_resource_from_dictionaries(const char *resource_dir,
                 audio_path = resource_reader_get(e->dict->resource_reader, sound_file);
                 if (audio_path) {
                     dict_entry_unref(e);
-                    break;
+                    return audio_path; /* mutex is not held here */
                 }
             }
         }
@@ -2659,7 +2671,7 @@ static char *resolve_audio_resource_from_dictionaries(const char *resource_dir,
     return audio_path;
 }
 
-static void on_decide_policy(WebKitWebView *v, WebKitPolicyDecision *d, WebKitPolicyDecisionType t, gpointer user_data) {
+static gboolean on_decide_policy(WebKitWebView *v, WebKitPolicyDecision *d, WebKitPolicyDecisionType t, gpointer user_data) {
     (void)v;
     /* target="_new"/"_blank" links fire NEW_WINDOW_ACTION — open them externally */
     if (t == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
@@ -2672,18 +2684,22 @@ static void on_decide_policy(WebKitWebView *v, WebKitPolicyDecision *d, WebKitPo
             g_app_info_launch_default_for_uri(uri, NULL, NULL);
         }
         webkit_policy_decision_ignore(d);
-        return;
+        return TRUE;
     }
     if (t == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
         WebKitNavigationPolicyDecision *nd = WEBKIT_NAVIGATION_POLICY_DECISION(d);
         WebKitNavigationAction *na = webkit_navigation_policy_decision_get_navigation_action(nd);
         WebKitURIRequest *req = webkit_navigation_action_get_request(na);
         const char *uri = webkit_uri_request_get_uri(req);
-        if (uri && (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://"))) {
+        if (!uri) {
+            webkit_policy_decision_ignore(d);
+            return TRUE;
+        }
+        if (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://")) {
             fprintf(stderr, "[EXTERNAL LINK CLICKED]: '%s'\n", uri);
             g_app_info_launch_default_for_uri(uri, NULL, NULL);
             webkit_policy_decision_ignore(d);
-            return;
+            return TRUE;
         }
         if (g_str_has_prefix(uri, "dict://")) {
             char *unescaped = g_uri_unescape_string(uri + 7, NULL);
@@ -2720,7 +2736,7 @@ static void on_decide_policy(WebKitWebView *v, WebKitPolicyDecision *d, WebKitPo
             g_free(clean_word);
             g_free(unescaped);
             webkit_policy_decision_ignore(d);
-            return;
+            return TRUE;
         } else if (g_str_has_prefix(uri, "gdlookup://localhost/")) {
             const char *word = uri + 21;
             char *unescaped = g_uri_unescape_string(word, NULL);
@@ -2729,7 +2745,7 @@ static void on_decide_policy(WebKitWebView *v, WebKitPolicyDecision *d, WebKitPo
             execute_search_now_for_query(final_word, TRUE);
             g_free(unescaped);
             webkit_policy_decision_ignore(d);
-            return;
+            return TRUE;
         } else if (g_str_has_prefix(uri, "sound://")) {
             if (!audio_try_play_encoded_sound_uri(uri, resolve_audio_resource_from_dictionaries, NULL)) {
                 const char *sound_file = uri + 8; // Skip "sound://"
@@ -2761,20 +2777,21 @@ static void on_decide_policy(WebKitWebView *v, WebKitPolicyDecision *d, WebKitPo
             }
             
             webkit_policy_decision_ignore(d);
-            return;
+            return TRUE;
         } else if (is_media_url(uri) && (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://"))) {
             audio_play_file(uri);
             webkit_policy_decision_ignore(d);
-            return;
+            return TRUE;
         } else if (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://")) {
             /* Open external web links in the default browser, not inside the dict WebView */
             fprintf(stderr, "[EXTERNAL URL]: '%s'\n", uri);
             g_app_info_launch_default_for_uri(uri, NULL, NULL);
             webkit_policy_decision_ignore(d);
-            return;
+            return TRUE;
         }
     }
     webkit_policy_decision_use(d);
+    return TRUE;
 }
 
 static void related_list_item_setup(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer user_data);
@@ -2991,7 +3008,7 @@ static void on_find_action(GSimpleAction *action, GVariant *parameter, gpointer 
     }
 }
 
-static GtkWidget* create_find_bar() {
+static GtkWidget* create_find_bar(void) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_widget_set_margin_start(box, 12);
     gtk_widget_set_margin_end(box, 12);
@@ -4860,7 +4877,6 @@ static void finalize_dictionary_loading(gboolean allow_random_word, gboolean syn
     dict_cache_garbage_collect(active_paths);
     g_ptr_array_free(active_paths, TRUE);
 
-    extern void settings_scan_notify(const char *name, const char *path, int event_type);
     settings_scan_notify(NULL, NULL, -1);
     if (!active_entry && all_dicts) {
         set_active_entry(all_dicts);
@@ -4886,7 +4902,15 @@ static void finalize_dictionary_loading(gboolean allow_random_word, gboolean syn
             "<h2>No Dictionaries Found</h2>"
             "<p>Open <b>Preferences</b> and add a dictionary directory.</p>",
             "file:///");
-    } else if (allow_random_word) {
+    }
+
+    if (startup_request != STARTUP_REQUEST_NONE) {
+        StartupRequest request = startup_request;
+        char *word = g_steal_pointer(&startup_request_word);
+        startup_request = STARTUP_REQUEST_NONE;
+        handle_startup_request(request, word);
+        g_free(word);
+    } else if (all_dicts && allow_random_word) {
         maybe_show_startup_random_word();
         const char *current = gtk_editable_get_text(GTK_EDITABLE(search_entry));
         if (current && strlen(current) == 0) {
@@ -5245,7 +5269,6 @@ static void loader_add_candidate_path(const char *path,
     g_free(family_key);
 }
 
-extern void settings_scan_notify(const char *name, const char *path, int event_type);
 
 static void collect_dictionary_candidate_paths_with_find(const char *dirpath,
                                                         GPtrArray *out_paths,
@@ -5542,7 +5565,6 @@ static gboolean on_dict_loaded_idle(gpointer user_data) {
         e->next = NULL;
 
         /* Notify active scan dialogs that this dictionary is finished loading */
-        extern void settings_scan_notify(const char *name, const char *path, int event_type);
         settings_scan_notify(e->name, e->path, DICT_LOADER_EVENT_FINISHED);
 
         if (app_settings && !settings_dictionary_enabled_by_path(app_settings, e->path, TRUE)) {
@@ -5685,7 +5707,6 @@ static void load_one_dict_worker(gpointer data, gpointer user_data) {
 
     /* Notify scan dialog that this specific file is now being loaded */
     {
-        extern void settings_scan_notify(const char *name, const char *path, int event_type);
         char *bn = g_path_get_basename(la->path);
         settings_scan_notify(bn ? bn : "(loading)", la->path, DICT_LOADER_EVENT_STARTED);
         g_free(bn);
@@ -5706,7 +5727,6 @@ static void load_one_dict_worker(gpointer data, gpointer user_data) {
         g_free(status);
         g_free(basename);
     } else {
-        extern void settings_scan_notify(const char *name, const char *path, int event_type);
         char *basename = g_path_get_basename(la->path);
         settings_scan_notify(basename ? basename : "(Unknown)", la->path, DICT_LOADER_EVENT_FAILED);
         g_free(basename);
@@ -5815,7 +5835,6 @@ static gpointer dict_load_thread(gpointer user_data) {
                     g_free(status);
                     g_free(basename);
                 } else {
-                    extern void settings_scan_notify(const char *name, const char *path, int event_type);
                     char *basename = g_path_get_basename(path);
                     settings_scan_notify(basename ? basename : "(Unknown)", path, DICT_LOADER_EVENT_FAILED);
                     g_free(basename);
@@ -6590,6 +6609,9 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
         app_show_window();
         return;
     }
+    if (startup_splash_is_active()) {
+        return; /* already loading; the window opens when that finishes */
+    }
 
     gboolean had_cached_entries = FALSE;
     gboolean discover_from_dirs = FALSE;
@@ -6841,55 +6863,65 @@ static int run_cli_search(const char *query, const char *in_dict) {
     return 0;
 }
 
+/* Requires the main window; see startup_request for the cold-start case. */
+static void handle_startup_request(StartupRequest request, const char *word) {
+    if (request == STARTUP_REQUEST_SCAN) {
+        if (word) {
+            scan_popup_show_for_word(word);
+        } else {
+            scan_popup_trigger_manual();
+        }
+    } else if (request == STARTUP_REQUEST_SEARCH) {
+        app_show_window();
+        if (word) {
+            gtk_editable_set_text(GTK_EDITABLE(search_entry), word);
+        }
+    }
+}
+
 static int on_command_line(GApplication *app, GApplicationCommandLine *cmdline, gpointer user_data) {
     (void)user_data;
     gchar **cmd_argv = g_application_command_line_get_arguments(cmdline, NULL);
-    gboolean trigger_scan = FALSE;
-    gboolean trigger_search = FALSE;
-    char *scan_word = NULL;
-    char *search_word = NULL;
+    StartupRequest request = STARTUP_REQUEST_NONE;
+    char *word = NULL;
 
     for (int i = 1; cmd_argv[i] != NULL; i++) {
         if (g_strcmp0(cmd_argv[i], "--scan") == 0) {
-            trigger_scan = TRUE;
-            if (cmd_argv[i+1] != NULL && !g_str_has_prefix(cmd_argv[i+1], "--")) {
-                scan_word = g_strdup(cmd_argv[i+1]);
-                i++; // Skip the word
-            }
+            request = STARTUP_REQUEST_SCAN;
         } else if (g_strcmp0(cmd_argv[i], "--search") == 0) {
-            trigger_search = TRUE;
-            if (cmd_argv[i+1] != NULL && !g_str_has_prefix(cmd_argv[i+1], "--")) {
-                search_word = g_strdup(cmd_argv[i+1]);
-                i++; // Skip the word
-            }
+            request = STARTUP_REQUEST_SEARCH;
+        } else {
+            continue;
+        }
+        g_clear_pointer(&word, g_free);
+        if (cmd_argv[i+1] != NULL && !g_str_has_prefix(cmd_argv[i+1], "--")) {
+            word = g_strdup(cmd_argv[i+1]);
+            i++; // Skip the word
         }
     }
     g_strfreev(cmd_argv);
 
+    if (request != STARTUP_REQUEST_NONE) {
+        prevent_startup_random_word = TRUE;
+        startup_random_word_pending = FALSE;
+    }
+
     if (!main_window) {
         g_application_activate(app);
-    } else if (!trigger_scan && !trigger_search) {
+    } else if (request == STARTUP_REQUEST_NONE) {
         app_show_window();
     }
 
-    if (trigger_scan) {
-        prevent_startup_random_word = TRUE;
-        startup_random_word_pending = FALSE;
-        if (scan_word) {
-            scan_popup_show_for_word(scan_word);
-            g_free(scan_word);
+    if (request != STARTUP_REQUEST_NONE) {
+        if (main_window && search_entry) {
+            handle_startup_request(request, word);
         } else {
-            scan_popup_trigger_manual();
-        }
-    } else if (trigger_search) {
-        prevent_startup_random_word = TRUE;
-        startup_random_word_pending = FALSE;
-        app_show_window();
-        if (search_word && search_entry) {
-            gtk_editable_set_text(GTK_EDITABLE(search_entry), search_word);
-            g_free(search_word);
+            startup_request = request;
+            g_free(startup_request_word);
+            startup_request_word = g_steal_pointer(&word);
         }
     }
+    g_free(word);
 
     return 0;
 }
@@ -6915,8 +6947,6 @@ int main(int argc, char *argv[]) {
     }
 
     g_log_set_writer_func(custom_log_writer, NULL, NULL);
-    // Disable compositing to fix rendering issues
-    setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 1);
     // Disable AT-SPI bridge to prevent GTK4 accessibility/tooltip crashes
     setenv("NO_AT_BRIDGE", "1", 1);
     // Completely disable GTK4 accessibility backend to prevent cleanup crashes on window close
@@ -7080,6 +7110,7 @@ int main(int argc, char *argv[]) {
     free_word_list(&favorite_words);
     g_free(active_scope_id);
     g_free(last_search_query);
+    g_free(startup_request_word);
 
     g_object_unref(app);
     set_active_entry(NULL);

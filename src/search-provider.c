@@ -23,8 +23,14 @@ void settings_scan_notify(const char *name, const char *path, int event_type) {
     (void)name; (void)path; (void)event_type;
 }
 
+/* In Flatpak the sandbox, and every process in it, goes away when the provider
+ * exits, so stay alive while an app instance we launched is running. */
+static guint running_children = 0;
+
 static gboolean on_idle_timeout(gpointer data) {
     (void)data;
+    idle_timeout_id = 0;
+    if (running_children > 0) return G_SOURCE_REMOVE;
     if (loop) g_main_loop_quit(loop);
     return G_SOURCE_REMOVE;
 }
@@ -34,6 +40,28 @@ static void reset_idle_timeout(void) {
         g_source_remove(idle_timeout_id);
     }
     idle_timeout_id = g_timeout_add_seconds(10, on_idle_timeout, NULL);
+}
+
+static void on_child_exited(GPid pid, gint wait_status, gpointer user_data) {
+    (void)wait_status; (void)user_data;
+    g_spawn_close_pid(pid);
+    running_children--;
+    reset_idle_timeout();
+}
+
+static void launch_app(const char *option, const char *word) {
+    const char *argv[] = { "diction", option, word, NULL };
+    GPid pid = 0;
+    GError *error = NULL;
+    if (!g_spawn_async(NULL, (char **)argv, NULL,
+                       G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD,
+                       NULL, NULL, &pid, &error)) {
+        g_printerr("Failed to launch diction: %s\n", error->message);
+        g_error_free(error);
+        return;
+    }
+    running_children++;
+    g_child_watch_add(pid, on_child_exited, NULL);
 }
 
 static void on_settings_changed(GFileMonitor *monitor, GFile *file, GFile *other_file, GFileMonitorEvent event_type, gpointer user_data) {
@@ -293,9 +321,7 @@ static gboolean handle_activate_result(
     
     char **parts = g_strsplit(identifier, "::", 2);
     if (g_strv_length(parts) == 2) {
-        const char *term = parts[1];
-        const char *argv[] = { "diction", "--search", term, NULL };
-        g_spawn_async(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+        launch_app("--search", parts[1]);
     }
     g_strfreev(parts);
     
@@ -317,8 +343,7 @@ static gboolean handle_launch_search(
     reset_idle_timeout();
     
     char *query = g_strjoinv(" ", (gchar **)terms);
-    const char *argv[] = { "diction", "--scan", query, NULL };
-    g_spawn_async(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+    launch_app("--scan", query);
     g_free(query);
     
     diction_search_provider_search_provider2_complete_launch_search(object, invocation);
@@ -359,7 +384,7 @@ int main(int argc, char *argv[]) {
     reset_idle_timeout();
     
     /* Setup file monitor to clear cache on settings change */
-    char *settings_path = g_build_filename(g_get_user_data_dir(), "diction", "settings.json", NULL);
+    char *settings_path = g_build_filename(g_get_user_config_dir(), "diction", SETTINGS_FILE, NULL);
     GFile *settings_file = g_file_new_for_path(settings_path);
     GFileMonitor *settings_monitor = g_file_monitor_file(settings_file, G_FILE_MONITOR_NONE, NULL, NULL);
     if (settings_monitor) {

@@ -74,7 +74,10 @@ static char* extract_xdxf_xml_from_archive(const char *archive_path, const char 
                 char buffer[32768];
                 int bytes_read;
                 while ((bytes_read = archive_read_data(a, buffer, sizeof(buffer))) > 0) {
-                    if (cancel_flag && g_atomic_int_get(cancel_flag) != expected) {
+                    gboolean cancelled = cancel_flag && g_atomic_int_get(cancel_flag) != expected;
+                    /* A short write means the disk is full; don't keep a partial file. */
+                    if (cancelled || write(fd, buffer, bytes_read) != bytes_read) {
+                        if (!cancelled) fprintf(stderr, "[XDXF] Failed to extract %s\n", extracted_path);
                         close(fd);
                         unlink(extracted_path);
                         g_free(extracted_path);
@@ -83,7 +86,6 @@ static char* extract_xdxf_xml_from_archive(const char *archive_path, const char 
                         archive_read_free(a);
                         return NULL;
                     }
-                    write(fd, buffer, bytes_read);
                 }
                 close(fd);
                 settings_scan_progress_notify(archive_path, 15);

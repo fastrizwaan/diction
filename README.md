@@ -32,12 +32,12 @@ You will need a C compiler (`gcc`), `meson`, `ninja-build`, and development head
 **For Debian / Ubuntu:**
 ```bash
 sudo apt update
-sudo apt install build-essential meson ninja-build libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libglib2.0-dev libjson-glib-dev zlib1g-dev libarchive-dev libzstd-dev liblzma-dev libbz2-dev wl-clipboard xclip
+sudo apt install build-essential meson ninja-build libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libglib2.0-dev libjson-glib-dev zlib1g-dev libarchive-dev libzstd-dev liblzma-dev libbz2-dev liblzo2-dev libxml2-dev libsqlite3-dev libsoup-3.0-dev wl-clipboard xclip
 ```
 
 **For Fedora / RHEL:**
 ```bash
-sudo dnf install gcc meson ninja-build gtk4-devel libadwaita-devel webkitgtk6.0-devel glib2-devel json-glib-devel zlib-devel libarchive-devel libzstd-devel xz-devel bzip2-devel wl-clipboard xclip
+sudo dnf install gcc meson ninja-build gtk4-devel libadwaita-devel webkitgtk6.0-devel glib2-devel json-glib-devel zlib-devel libarchive-devel libzstd-devel xz-devel bzip2-devel lzo-devel libxml2-devel sqlite-devel libsoup3-devel wl-clipboard xclip
 ```
 *(Note: On Fedora Silverblue or Kinoite, use `rpm-ostree install` instead of `dnf install`, or compile inside a `toolbox`/`distrobox` container.)*
 

@@ -26,7 +26,7 @@ struct DictZip {
 };
 
 static uint16_t ru16(const unsigned char *p) { return p[0] | (p[1] << 8); }
-static uint32_t ru32(const unsigned char *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24); }
+static uint32_t ru32(const unsigned char *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
 
 DictZip* dictzip_open(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -44,7 +44,8 @@ DictZip* dictzip_open(const char *path) {
     uint16_t xlen = 0;
     if (fread(&xlen, 2, 1, f) != 1) { fclose(f); return NULL; }
 
-    unsigned char *extra = malloc(xlen);
+    unsigned char *extra = malloc((size_t)xlen + 1);
+    if (!extra) { fclose(f); return NULL; }
     if (fread(extra, 1, xlen, f) != xlen) { free(extra); fclose(f); return NULL; }
 
     unsigned char *p = extra;
@@ -60,14 +61,18 @@ DictZip* dictzip_open(const char *path) {
             if (sublen < 6) break;
             
             dz = calloc(1, sizeof(DictZip));
+            if (!dz) break;
             dz->f = f;
             dz->chlen = ru16(p + 4 + 2);
             dz->chcnt = ru16(p + 4 + 4);
             
-            if (sublen < 6 + 2 * dz->chcnt) { free(dz); dz = NULL; break; }
+            if (dz->chlen == 0 || sublen < 6 + 2 * dz->chcnt) { free(dz); dz = NULL; break; }
             
             dz->lens = malloc(dz->chcnt * sizeof(uint32_t));
             dz->offs = malloc(dz->chcnt * sizeof(uint64_t));
+            if (dz->chcnt > 0 && (!dz->lens || !dz->offs)) {
+                free(dz->lens); free(dz->offs); free(dz); dz = NULL; break;
+            }
             
             for (uint32_t i = 0; i < dz->chcnt; i++) {
                 dz->lens[i] = ru16(p + 4 + 6 + 2 * i);
@@ -111,6 +116,7 @@ DictZip* dictzip_open(const char *path) {
 unsigned char* dictzip_read(DictZip *dz, uint64_t offset, uint32_t length, size_t *out_len) {
     if (length == 0) {
         unsigned char *result = malloc(2);
+        if (!result) return NULL;
         result[0] = result[1] = '\0';
         *out_len = 0;
         return result;
@@ -208,7 +214,11 @@ unsigned char* dictzip_read(DictZip *dz, uint64_t offset, uint32_t length, size_
         
         if (decomp_ptr + block_decomp_len > total_buf_size) {
             total_buf_size = decomp_ptr + block_decomp_len + dz->chlen;
-            full_decomp = realloc(full_decomp, total_buf_size);
+            unsigned char *grown = realloc(full_decomp, total_buf_size);
+            if (!grown) {
+                free(full_decomp); g_mutex_unlock(&dz->dz_mutex); return NULL;
+            }
+            full_decomp = grown;
         }
         
         memcpy(full_decomp + decomp_ptr, block_data, block_decomp_len);
@@ -216,7 +226,13 @@ unsigned char* dictzip_read(DictZip *dz, uint64_t offset, uint32_t length, size_
     }
 
     uint32_t in_block_off = (uint32_t)(offset % dz->chlen);
-    unsigned char *result = malloc(length + 2);
+    if (in_block_off >= decomp_ptr) {
+        free(full_decomp); g_mutex_unlock(&dz->dz_mutex); return NULL;
+    }
+    if (length > decomp_ptr - in_block_off) {
+        length = (uint32_t)(decomp_ptr - in_block_off); /* short final block */
+    }
+    unsigned char *result = malloc((size_t)length + 2);
     if (!result) {
         printf("[DZ ERROR] Could not allocate result (%u bytes)\n", length + 2);
         free(full_decomp); g_mutex_unlock(&dz->dz_mutex); return NULL;

@@ -564,15 +564,7 @@ static DictMmap *open_cached_stardict(const char *cache_path, char *bookname, ch
             if (g_str_has_suffix(dict_path, ".dz") || g_str_has_suffix(dict_path, ".DZ")) {
                 dict->source_dz = dictzip_open(dict_path);
             } else {
-                dict->source_fd = open(dict_path, O_RDONLY);
-                if (dict->source_fd >= 0) {
-                    struct stat s_st;
-                    fstat(dict->source_fd, &s_st);
-                    dict->source_size = s_st.st_size;
-                    dict->source_mmap = mmap(NULL, dict->source_size, PROT_READ, MAP_SHARED, dict->source_fd, 0);
-                    close(dict->source_fd);
-                    dict->source_fd = -1;
-                }
+                dict_mmap_map_source(dict, dict_path);
             }
             if (header->stardict_sts[0] != '\0') {
                 dict->stardict_sts = g_strdup(header->stardict_sts);

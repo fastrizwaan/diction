@@ -1,6 +1,6 @@
 app-id: io.github.fastrizwaan.diction
 runtime: org.gnome.Platform
-runtime-version: '50'
+runtime-version: '51'
 sdk: org.gnome.Sdk
 command: diction
 finish-args:
@@ -17,8 +17,27 @@ finish-args:
   - --own-name=io.github.fastrizwaan.diction
   - --own-name=io.github.fastrizwaan.diction.SearchProvider
 modules:
+  # wl-paste, used by --scan and the global scan shortcut
+  - name: wl-clipboard
+    buildsystem: meson
+    config-opts:
+      - -Dzshcompletiondir=no
+      - -Dfishcompletiondir=no
+    cleanup:
+      - /share/bash-completion
+      - /share/man
+    sources:
+      - type: git
+        url: https://github.com/bugaevc/wl-clipboard.git
+        tag: v2.3.0
+        commit: 67a7b937895bceec1ae5ccebb10216f63f70ca1b
   - name: diction
     buildsystem: meson
     sources:
       - type: dir
         path: ..
+        skip:
+          - .git
+          - build
+          - goldendict-ng
+          - test art of zim

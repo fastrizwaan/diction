@@ -42,17 +42,8 @@ void dict_mmap_ensure_source(DictMmap *dict) {
     if (g_str_has_suffix(path, ".dz")) {
         dict->source_dz = dictzip_open(path);
     } else if (g_str_has_suffix(path, ".dsl") || g_str_has_suffix(path, ".dict") || g_str_has_suffix(path, ".xdxf")) {
-        dict->source_fd = open(path, O_RDONLY);
-        if (dict->source_fd >= 0) {
-            struct stat s_st;
-            fstat(dict->source_fd, &s_st);
-            dict->source_size = s_st.st_size;
-            dict->source_mmap = mmap(NULL, dict->source_size, PROT_READ, MAP_SHARED, dict->source_fd, 0);
-            close(dict->source_fd);
-            dict->source_fd = -1;
-        }
+        dict_mmap_map_source(dict, path);
     } else if (g_str_has_suffix(path, ".mdx")) {
-        extern void mdx_ensure_context(DictMmap *dict);
         mdx_ensure_context(dict);
     }
     g_mutex_unlock(&dict_loader_mutex);
@@ -75,10 +66,8 @@ void dict_mmap_ensure_resources(DictMmap *dict) {
     }
     
     if (g_str_has_suffix(path, ".dsl") || g_str_has_suffix(path, ".dz")) {
-        extern char* dsl_prepare_resource_dir(const char *path, ResourceReader **out_reader);
         dict->resource_dir = dsl_prepare_resource_dir(path, &dict->resource_reader);
     } else if (g_str_has_suffix(path, ".mdx")) {
-        extern void mdx_ensure_resources(DictMmap *dict);
         mdx_ensure_resources(dict);
     }
     g_mutex_unlock(&dict_loader_mutex);
@@ -101,6 +90,10 @@ static const char* dict_get_definition_raw(DictMmap *dict, const FlatTreeEntry *
 
     /* 1. Direct memory map read for plain source-backed dicts (e.g., .dsl, .dict) */
     if (dict->source_mmap) {
+        if (entry->d_off > dict->source_size || entry->d_len > dict->source_size - entry->d_off) {
+            if (out_len) *out_len = 0;
+            return NULL;
+        }
         if (dict->stardict_sts) {
             char *transcoded = stardict_transcode_article(dict->source_mmap + entry->d_off, entry->d_len, dict->stardict_sts);
             if (out_len) *out_len = transcoded ? strlen(transcoded) : 0;
@@ -372,14 +365,6 @@ DictFormat dict_detect_format(const char *path) {
 
 /* ── single dictionary loader ────────────────────────────── */
 
-/* Forward declarations for format-specific parsers */
-extern DictMmap* parse_bgl_file(const char *path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_mdx_file(const char *path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_stardict(const char *ifo_path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_slob_file(const char *path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_dictd_file(const char *index_path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_sdict_file(const char *path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_wiki_file(const char *path, volatile gint *cancel_flag, gint expected);
 
 void dict_mmap_ensure_icon(DictMmap *dict) {
     if (!dict || dict->icon_path) return;

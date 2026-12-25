@@ -45,3 +45,23 @@ void dict_mmap_close(DictMmap *dict) {
         g_free(dict);
     }
 }
+
+gboolean dict_mmap_map_source(DictMmap *dict, const char *path) {
+    dict->source_fd = -1;
+    dict->source_mmap = NULL;
+    dict->source_size = 0;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return FALSE;
+
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+        void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+        if (map != MAP_FAILED) {
+            dict->source_mmap = map;
+            dict->source_size = (size_t)st.st_size;
+        }
+    }
+    close(fd);
+    return dict->source_mmap != NULL;
+}

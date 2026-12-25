@@ -290,22 +290,29 @@ void scan_popup_trigger_manual(void) {
     g_print("[DEBUG-SCAN] scan_popup_trigger_manual() called.\n");
     
     char *text = NULL;
-    gchar *std_out = NULL;
-    
-    gboolean we_own_primary = primary_clipboard ? gdk_clipboard_is_local(primary_clipboard) : FALSE;
-    gboolean we_own_clipboard = regular_clipboard ? gdk_clipboard_is_local(regular_clipboard) : FALSE;
+    /* Not gdk_clipboard_is_local(): it is also TRUE before the first offer
+     * arrives, i.e. until one of our windows gets focus. */
+    gboolean we_own_primary = primary_clipboard && gdk_clipboard_get_content(primary_clipboard);
+    gboolean we_own_clipboard = regular_clipboard && gdk_clipboard_get_content(regular_clipboard);
 
     if (!we_own_primary && !we_own_clipboard) {
-        if (g_spawn_command_line_sync("wl-paste -p", &std_out, NULL, NULL, NULL) && std_out && *std_out) {
-            text = g_strdup(std_out);
-        } else if (g_spawn_command_line_sync("wl-paste", &std_out, NULL, NULL, NULL) && std_out && *std_out) {
-            text = g_strdup(std_out);
-        } else if (g_spawn_command_line_sync("xclip -o -selection primary", &std_out, NULL, NULL, NULL) && std_out && *std_out) {
-            text = g_strdup(std_out);
-        } else if (g_spawn_command_line_sync("xclip -o -selection clipboard", &std_out, NULL, NULL, NULL) && std_out && *std_out) {
-            text = g_strdup(std_out);
+        /* Without a data-control protocol wl-paste waits for keyboard focus,
+         * which may never come, so bound each attempt. */
+        static const char *const commands[] = {
+            "timeout 1 wl-paste -n -p",
+            "timeout 1 wl-paste -n",
+            "timeout 1 xclip -o -selection primary",
+            "timeout 1 xclip -o -selection clipboard",
+        };
+        for (gsize i = 0; i < G_N_ELEMENTS(commands) && !text; i++) {
+            gchar *std_out = NULL;
+            gint status = 0;
+            if (g_spawn_command_line_sync(commands[i], &std_out, NULL, &status, NULL) &&
+                g_spawn_check_wait_status(status, NULL) && std_out && *std_out) {
+                text = g_steal_pointer(&std_out);
+            }
+            g_free(std_out);
         }
-        g_free(std_out);
     } else {
         g_print("[DEBUG-SCAN] We own the clipboard locally. Skipping wl-paste to avoid deadlock.\n");
     }

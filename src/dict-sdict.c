@@ -57,7 +57,8 @@ static char* decompress_zlib(const unsigned char *src, size_t src_len, size_t *o
 
     int ret;
     while ((ret = inflate(&strm, Z_NO_FLUSH)) != Z_STREAM_END) {
-        if (ret == Z_BUF_ERROR || ret == Z_OK) {
+        /* Output space left means the input ran out: the data is truncated. */
+        if ((ret == Z_BUF_ERROR || ret == Z_OK) && strm.avail_out == 0) {
             size_t used = cap - strm.avail_out;
             cap *= 2;
             dest = g_realloc(dest, cap + 1);
@@ -95,7 +96,7 @@ static char* decompress_bz2(const unsigned char *src, size_t src_len, size_t *ou
 
     int ret;
     while ((ret = BZ2_bzDecompress(&strm)) != BZ_STREAM_END) {
-        if (ret == BZ_OK) {
+        if (ret == BZ_OK && strm.avail_out == 0) {
             size_t used = cap - strm.avail_out;
             cap *= 2;
             dest = g_realloc(dest, cap + 1);
@@ -214,11 +215,23 @@ DictMmap* parse_sdict_file(const char *path, volatile gint *cancel_flag, gint ex
     uint8_t compression = header.compression & 0x0F;
     
     /* Load title */
-    fseek(f, header.titleOffset, SEEK_SET);
+    struct stat src_st;
     uint32_t title_size = 0;
-    fread(&title_size, 4, 1, f);
-    unsigned char *title_raw = g_malloc(title_size);
-    fread(title_raw, 1, title_size, f);
+    if (fstat(fileno(f), &src_st) != 0 ||
+        fseek(f, header.titleOffset, SEEK_SET) != 0 ||
+        fread(&title_size, 4, 1, f) != 1 ||
+        (guint64)title_size > (guint64)src_st.st_size) {
+        fprintf(stderr, "[SDICT] Corrupt header: %s\n", path);
+        fclose(f);
+        return NULL;
+    }
+    unsigned char *title_raw = g_malloc((gsize)title_size + 1);
+    if (fread(title_raw, 1, title_size, f) != title_size) {
+        fprintf(stderr, "[SDICT] Truncated title: %s\n", path);
+        g_free(title_raw);
+        fclose(f);
+        return NULL;
+    }
 
     char *bookname = NULL;
     size_t out_len = 0;
@@ -240,8 +253,8 @@ DictMmap* parse_sdict_file(const char *path, volatile gint *cancel_flag, gint ex
                 if (data != MAP_FAILED) {
                     fprintf(stderr, "[SDICT] Cache loaded successfully: %s\n", cache_path);
                     DictMmap *dict = g_new0(DictMmap, 1);
-                    dict->fd = fd;
-                    close(dict->fd);
+                    close(fd); /* the mapping stays valid */
+                    fd = -1;
                     dict->fd = -1;
                     dict->data = data;
                     dict->size = st.st_size;
@@ -267,7 +280,7 @@ DictMmap* parse_sdict_file(const char *path, volatile gint *cancel_flag, gint ex
                     fprintf(stderr, "[SDICT] Cache mmap failed: %s (size=%zu)\n", cache_path, (size_t)st.st_size);
                 }
             }
-            close(fd);
+            if (fd >= 0) close(fd);
         }
     }
 
@@ -336,8 +349,10 @@ DictMmap* parse_sdict_file(const char *path, volatile gint *cancel_flag, gint ex
         }
 
         char *word_buf = g_malloc0(word_size + 1);
-        if (word_size > 0) {
-            fread(word_buf, 1, word_size, f);
+        if (fread(word_buf, 1, word_size, f) != word_size) {
+            fprintf(stderr, "[SDICT] Truncated headword at pos %u\n", pos);
+            g_free(word_buf);
+            break;
         }
 
         /* Load article */

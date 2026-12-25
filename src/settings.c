@@ -10,19 +10,10 @@
 #include "dict-cache.h"
 #include "dict-loader.h"
 
-/* Parsers used by settings_resolve_dictionary_name() */
-extern DictMmap* parse_stardict(const char *ifo_path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_mdx_file(const char *path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_bgl_file(const char *path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_slob_file(const char *path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_sdict_file(const char *path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_xdxf_file(const char *path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_dictd_file(const char *path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_zim_file(const char *path, volatile gint *cancel_flag, gint expected);
-extern DictMmap* parse_wiki_file(const char *path, volatile gint *cancel_flag, gint expected);
 
 static GPtrArray *settings_collect_mdx_companion_paths(const char *mdx_path);
 static gboolean ends_with_ci(const char *text, const char *suffix);
+static void settings_ensure_default_wikis(AppSettings *settings);
 
 
 static char *settings_fallback_dictionary_name(const char *path) {
@@ -1003,6 +994,16 @@ void settings_prune_directory_dictionaries(AppSettings *settings, GHashTable *lo
 }
 
 // Settings load/save
+/* NULL when the member is missing or is not a string (settings written by an
+ * older version, or edited by hand). */
+static const char *json_string_member_or_null(JsonObject *obj, const char *name) {
+    JsonNode *node = json_object_get_member(obj, name);
+    if (!node || !JSON_NODE_HOLDS_VALUE(node) || json_node_get_value_type(node) != G_TYPE_STRING) {
+        return NULL;
+    }
+    return json_node_get_string(node);
+}
+
 AppSettings* settings_load(void) {
     AppSettings *settings = g_new0(AppSettings, 1);
     settings->dictionaries = g_ptr_array_new_with_free_func((GDestroyNotify)dict_config_free);
@@ -1069,14 +1070,14 @@ AppSettings* settings_load(void) {
     JsonObject *obj = json_node_get_object(root);
 
     // Theme
-    const char *theme = json_object_get_string_member(obj, "theme");
+    const char *theme = json_string_member_or_null(obj, "theme");
     if (theme) {
         g_free(settings->theme);
         settings->theme = g_strdup(theme);
     }
 
     // Font
-    const char *font_family = json_object_get_string_member(obj, "font_family");
+    const char *font_family = json_string_member_or_null(obj, "font_family");
     if (font_family) {
         g_free(settings->font_family);
         settings->font_family = g_strdup(font_family);
@@ -1088,13 +1089,13 @@ AppSettings* settings_load(void) {
     }
 
     // Color Theme
-    const char *color_theme = json_object_get_string_member(obj, "color_theme");
+    const char *color_theme = json_string_member_or_null(obj, "color_theme");
     if (color_theme) {
         g_free(settings->color_theme);
         settings->color_theme = g_strdup(color_theme);
     }
 
-    const char *render_style = json_object_get_string_member(obj, "render_style");
+    const char *render_style = json_string_member_or_null(obj, "render_style");
     if (render_style && *render_style) {
         g_free(settings->render_style);
         settings->render_style = g_strdup(render_style);
@@ -1116,9 +1117,7 @@ AppSettings* settings_load(void) {
         if (settings->scan_popup_delay_ms < 100) settings->scan_popup_delay_ms = 100;
         if (settings->scan_popup_delay_ms > 5000) settings->scan_popup_delay_ms = 5000;
     }
-    const char *scan_modifier_key = json_object_has_member(obj, "scan_modifier_key")
-        ? json_object_get_string_member(obj, "scan_modifier_key")
-        : NULL;
+    const char *scan_modifier_key = json_string_member_or_null(obj, "scan_modifier_key");
     if (scan_modifier_key && (
             g_strcmp0(scan_modifier_key, "none") == 0 ||
             g_strcmp0(scan_modifier_key, "ctrl") == 0 ||
@@ -1127,7 +1126,7 @@ AppSettings* settings_load(void) {
         g_free(settings->scan_modifier_key);
         settings->scan_modifier_key = g_strdup(scan_modifier_key);
     }
-    const char *global_shortcut = json_object_get_string_member(obj, "global_shortcut");
+    const char *global_shortcut = json_string_member_or_null(obj, "global_shortcut");
     if (global_shortcut) {
         g_free(settings->global_shortcut);
         settings->global_shortcut = g_strdup(global_shortcut);
@@ -1172,10 +1171,11 @@ AppSettings* settings_load(void) {
             JsonNode *node = json_array_get_element(dicts, i);
             if (JSON_NODE_HOLDS_OBJECT(node)) {
                 JsonObject *dobj = json_node_get_object(node);
-                const char *name = json_object_get_string_member(dobj, "name");
-                const char *path = json_object_get_string_member(dobj, "path");
-                const char *source = json_object_get_string_member(dobj, "source");
-                int enabled = json_object_get_int_member(dobj, "enabled");
+                const char *name = json_string_member_or_null(dobj, "name");
+                const char *path = json_string_member_or_null(dobj, "path");
+                const char *source = json_string_member_or_null(dobj, "source");
+                int enabled = json_object_has_member(dobj, "enabled")
+                    ? (int)json_object_get_int_member(dobj, "enabled") : 1;
                 
                 if (path && g_path_is_absolute(path)) {
                     /* Prefer .dsl.dz over a plain .dsl entry saved in settings */
@@ -1210,10 +1210,10 @@ AppSettings* settings_load(void) {
             JsonNode *node = json_array_get_element(groups, i);
             if (JSON_NODE_HOLDS_OBJECT(node)) {
                 JsonObject *gobj = json_node_get_object(node);
-                const char *gname = json_object_get_string_member(gobj, "name");
+                const char *gname = json_string_member_or_null(gobj, "name");
                 if (gname) {
                     DictGroup *grp = dict_group_new(gname);
-                    const char *gsource = json_object_has_member(gobj, "source") ? json_object_get_string_member(gobj, "source") : NULL;
+                    const char *gsource = json_string_member_or_null(gobj, "source");
                     if (gsource) {
                         g_free(grp->source);
                         grp->source = g_strdup(gsource);
@@ -1235,13 +1235,12 @@ AppSettings* settings_load(void) {
     g_object_unref(parser);
     g_free(path);
 
-    extern void settings_ensure_default_wikis(AppSettings *settings);
     settings_ensure_default_wikis(settings);
 
     return settings;
 }
 
-void settings_ensure_default_wikis(AppSettings *settings) {
+static void settings_ensure_default_wikis(AppSettings *settings) {
     char *dicts_dir = get_dictionary_data_dir();
     g_mkdir_with_parents(dicts_dir, 0755);
 

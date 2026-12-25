@@ -87,8 +87,8 @@ DictMmap* parse_dictd_file(const char *index_path, volatile gint *cancel_flag, g
                 const char *data = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
                 if (data != MAP_FAILED) {
                     DictMmap *dict = g_new0(DictMmap, 1);
-                    dict->fd = fd;
-                    close(dict->fd);
+                    close(fd); /* the mapping stays valid */
+                    fd = -1;
                     dict->fd = -1;
                     dict->data = data;
                     dict->size = st.st_size;
@@ -114,11 +114,7 @@ DictMmap* parse_dictd_file(const char *index_path, volatile gint *cancel_flag, g
                     }
                     if (!dict->index || dict->index->count == 0) {
                         fprintf(stderr, "[DICTD] Cache invalid structure. Rebuilding completely.\n");
-                        flat_index_close(dict->index);
-                        if (dict->chunk_reader) dict_chunk_reader_free(dict->chunk_reader);
-                        munmap((void*)dict->data, dict->size);
-                        close(dict->fd);
-                        g_free(dict);
+                        dict_mmap_close(dict);
                         /* fallthrough to rebuild */
                     } else {
                         g_free(dict_path);
@@ -126,7 +122,7 @@ DictMmap* parse_dictd_file(const char *index_path, volatile gint *cancel_flag, g
                         return dict;
                     }
                 }
-                close(fd);
+                if (fd >= 0) close(fd);
             }
         }
     }

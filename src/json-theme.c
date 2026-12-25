@@ -1,4 +1,5 @@
 #include "json-theme.h"
+#include "theme-palette.h"
 #include <json-glib/json-glib.h>
 #include <glib/gstdio.h>
 #include <string.h>
@@ -9,7 +10,6 @@ typedef struct {
     char *fg;
     char *accent;
     char *link;
-    char *border;
     char *heading;
     char *trn;
     char *translit;
@@ -28,7 +28,6 @@ static void json_theme_free(JsonTheme *theme) {
     g_free(theme->fg);
     g_free(theme->accent);
     g_free(theme->link);
-    g_free(theme->border);
     g_free(theme->heading);
     g_free(theme->trn);
     g_free(theme->translit);
@@ -148,6 +147,8 @@ static gboolean scope_starts_with(const char *scope, const char *prefix) {
 }
 
 static void apply_token_rule(const char *json_rule, const char *color, JsonTheme *theme, int *slot_scores) {
+    const char *normalized = theme_color_normalize(color, theme->bg);
+    if (!normalized) return;
     char *trimmed_rule = g_strstrip(g_strdup(json_rule));
 
     for (int i = 0; token_map[i].scope != NULL; i++) {
@@ -171,7 +172,7 @@ static void apply_token_rule(const char *json_rule, const char *color, JsonTheme
                 
                 if (target) {
                     g_free(*target);
-                    *target = g_strdup(color);
+                    *target = g_strdup(normalized);
                 }
                 slot_scores[slot] = score;
             }
@@ -276,17 +277,18 @@ static JsonTheme *load_theme_from_json(const char *path) {
         if (colors) {
             const char *val;
             if ((val = json_object_get_string_safe(colors, "editor.background")))
-                theme->bg = g_strdup(val);
+                theme->bg = g_strdup(theme_color_normalize(val, NULL));
             if ((val = json_object_get_string_safe(colors, "editor.foreground")))
-                theme->fg = g_strdup(val);
-            if ((val = json_object_get_string_safe(colors, "textLink.foreground")) ||
-                (val = json_object_get_string_safe(colors, "editor.selectionBackground")))
-                theme->link = g_strdup(val);
-            if ((val = json_object_get_string_safe(colors, "editorLineNumber.foreground")) ||
-                (val = json_object_get_string_safe(colors, "tab.border")) ||
-                (val = json_object_get_string_safe(colors, "editorGroup.border")))
-                theme->border = g_strdup(val);
+                theme->fg = g_strdup(theme_color_normalize(val, theme->bg));
+            if ((val = json_object_get_string_safe(colors, "textLink.foreground")))
+                theme->link = g_strdup(theme_color_normalize(val, theme->bg));
         }
+    }
+
+    /* Token colors are blended with it */
+    if (!theme->bg) {
+        const char *type = json_object_get_string_safe(obj, "type");
+        theme->bg = g_strdup(type && strstr(type, "light") ? "#ffffff" : "#1e1e1e");
     }
 
     if (json_object_has_member(obj, "tokenColors")) {
@@ -295,9 +297,11 @@ static JsonTheme *load_theme_from_json(const char *path) {
     }
     
     /* Fallbacks for essential colors */
-    if (!theme->bg) theme->bg = g_strdup("#1e1e1e");
-    if (!theme->fg) theme->fg = g_strdup("#d4d4d4");
-    if (!theme->border) theme->border = g_strdup("#444444");
+    if (!theme->fg) theme->fg = g_strdup(theme_color_is_dark(theme->bg) ? "#ffffff" : "#000000");
+    if (!theme->link) {
+        /* As in ViTE, links look like functions, or else like keywords */
+        theme->link = g_strdup(theme->heading ? theme->heading : theme->accent ? theme->accent : theme->fg);
+    }
     if (!theme->accent) theme->accent = g_strdup(theme->fg);
     if (!theme->heading) theme->heading = g_strdup(theme->fg);
     if (!theme->trn) theme->trn = g_strdup(theme->fg);
@@ -306,17 +310,6 @@ static JsonTheme *load_theme_from_json(const char *path) {
     if (!theme->com) theme->com = g_strdup(theme->fg);
     if (!theme->pos) theme->pos = g_strdup(theme->fg);
     if (!theme->string) theme->string = g_strdup(theme->fg);
-
-    if (!theme->link) {
-        /* Intelligent link fallback based on background luminance */
-        gboolean is_dark = TRUE;
-        int r, g, b;
-        if (theme->bg && sscanf(theme->bg + 1, "%02x%02x%02x", &r, &g, &b) == 3) {
-            double lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            is_dark = lum < 128;
-        }
-        theme->link = g_strdup(is_dark ? "#7fb0e0" : "#005bbb");
-    }
 
     g_object_unref(parser);
     return theme;
@@ -397,7 +390,6 @@ gboolean json_theme_get_palette_by_name(const char *name, dsl_theme_palette *out
             out_palette->fg = theme->fg;
             out_palette->accent = theme->accent;
             out_palette->link = theme->link;
-            out_palette->border = theme->border;
             out_palette->heading = theme->heading;
             out_palette->trn = theme->trn;
             out_palette->translit = theme->translit;

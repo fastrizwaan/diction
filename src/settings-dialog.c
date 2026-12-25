@@ -8,6 +8,7 @@
 #include <pango/pangocairo.h>
 #include <adwaita.h>
 #include "json-theme.h"
+#include "theme-palette.h"
 #include "app-actions.h"
 
 /* Normalize path strings used as keys in the scanning UI. This ensures the
@@ -2332,9 +2333,12 @@ static void on_color_theme_row_changed(AdwComboRow *row, GParamSpec *pspec, Sett
     data->settings->color_theme = g_strdup(g_ptr_array_index(all_names, idx));
     settings_save(data->settings);
     
-    /* Trigger refresh of results to see new theme */
+    /* Recolor the window and the open pages, then render the results again:
+     * colors inside of entries are adapted to a light or dark page */
     if (data->font_changed_callback)
         data->font_changed_callback(data->font_changed_user_data);
+    if (data->soft_reload_callback)
+        data->soft_reload_callback(data->user_data);
 }
 
 /* ---- Font callbacks ---- */
@@ -2598,14 +2602,11 @@ GtkWidget* settings_dialog_new(GtkWindow *parent, AppSettings *settings,
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(color_theme_row), "Color Preset");
 
     GtkStringList *color_model = gtk_string_list_new(NULL);
-    const char *hardcoded_titles[] = {"Default", "Solarized", "Dracula", "Nord", "Gruvbox", "Monokai", "Material", "Ocean", "Forest", "Sepia"};
-    const char *hardcoded_names[] = {"default", "solarized", "dracula", "nord", "gruvbox", "monokai", "material", "ocean", "forest", "sepia"};
-    int n_hardcoded = 10;
     
     GPtrArray *all_theme_names = g_ptr_array_new_with_free_func(g_free);
-    for (int i=0; i<n_hardcoded; i++) {
-        gtk_string_list_append(color_model, hardcoded_titles[i]);
-        g_ptr_array_add(all_theme_names, g_strdup(hardcoded_names[i]));
+    for (int i=0; i<theme_palette_builtin_count(); i++) {
+        gtk_string_list_append(color_model, theme_palette_builtin_title(i));
+        g_ptr_array_add(all_theme_names, g_strdup(theme_palette_builtin_id(i)));
     }
     
     json_theme_manager_init();

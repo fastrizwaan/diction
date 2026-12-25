@@ -12,6 +12,7 @@
 #include "dict-loader.h"
 #include "dict-cache.h"
 #include "dict-render.h"
+#include "theme-palette.h"
 #include "global-shortcut.h"
 #include "settings.h"
 #include "audio-playback.h"
@@ -4334,10 +4335,11 @@ static void update_theme_colors(void) {
 
     dsl_theme_palette palette;
     dict_render_get_theme_palette(app_settings->color_theme, dark_mode, &palette);
+    dark_mode = theme_palette_is_dark(&palette);
 
     GdkRGBA bg_color;
     if (!gdk_rgba_parse(&bg_color, palette.bg))
-        gdk_rgba_parse(&bg_color, dark_mode ? "#1e1e21" : "#ffffff");
+        gdk_rgba_parse(&bg_color, dark_mode ? "#1e1e1e" : "#ffffff");
 
     /* Derive colors for JS injection, matching dict-render.c logic */
     char gold_surface[16], gold_badge[16];
@@ -4393,8 +4395,7 @@ static void update_theme_colors(void) {
         palette.translit, palette.border, dark_mode ? "#ffd700" : "#ffeb3b",
         gold_surface, gold_badge, slate_surface, slate_badge,
         paper_surface, paper_edge, paper_accent,
-        dark_mode ? "#242424" : "#f5f5f5", dark_mode ? "#ececec" : "#222222",
-        dark_mode ? "#555555" : "#d0d0d0", pbg, phov,
+        palette.code_bg, palette.fg, palette.table_border, pbg, phov,
         dark_mode ? "#ff6b6b" : "#d32f2f",
         dark_mode ? "0 1px 0 rgba(0,0,0,0.22)" : "none");
 
@@ -4445,9 +4446,9 @@ static void update_theme_colors(void) {
                (int)(shift_color_component(b, shift2, !dark_mode) * 255));
 
     /* Compute hover rgba manually (alpha() is GTK3-only syntax) */
-    unsigned int ar = 0x33, ag = 0x99, ab = 0xcc;
-    if (palette.accent && palette.accent[0] == '#' && strlen(palette.accent) >= 7)
-        sscanf(palette.accent + 1, "%02x%02x%02x", &ar, &ag, &ab);
+    const char *accent = is_default_theme ? "#3584e4" : theme_palette_ui_accent(&palette);
+    unsigned int ar = 0x35, ag = 0x84, ab = 0xe4;
+    sscanf(accent + 1, "%02x%02x%02x", &ar, &ag, &ab);
     char hover_color[64];
     if (is_default_theme) {
         g_strlcpy(hover_color, dark_mode ? "rgba(255, 255, 255, 0.06)" : "rgba(0, 0, 0, 0.05)", sizeof(hover_color));
@@ -4466,13 +4467,12 @@ static void update_theme_colors(void) {
      */
     /* is_default_theme declared above */
 
-    const char *w_bg = (is_default_theme) ? (dark_mode ? "#1e1e21" : "#ffffff") : palette.bg;
-    const char *h_bg = (is_default_theme) ? (dark_mode ? "#1e1e21" : "#ffffff") : palette.bg;
-    const char *ch_bg = (is_default_theme) ? (dark_mode ? "#1e1e21" : "#ffffff") : palette.bg;
-    const char *w_fg = (is_default_theme) ? (dark_mode ? "#ffffff" : "#222222") : palette.fg;
-    const char *sidebar_bg = (is_default_theme) ? (dark_mode ? "#2e2e32" : "#f6f6f6") : c_chrome;
-    const char *accent = (is_default_theme) ? (dark_mode ? "#3584e4" : "#e45649") : palette.accent;
-    const char *popover_bg = (is_default_theme) ? (dark_mode ? "#2e2e32" : "#ffffff") : c_surface;
+    const char *w_bg = palette.bg;
+    const char *w_fg = palette.fg;
+    /* The default theme has the sidebar of Adwaita */
+    const char *sidebar_bg = is_default_theme ? (dark_mode ? "#2e2e32" : "#ebebed") : c_chrome;
+    const char *popover_bg = is_default_theme ? (dark_mode ? "#2e2e32" : "#ffffff") : c_surface;
+    const char *accent_fg = theme_color_text_on(accent);
 
     /* Selection colors: standard neutral grey for hover, soft tint for activation */
     char sidebar_hover[64];
@@ -4482,11 +4482,11 @@ static void update_theme_colors(void) {
     char sidebar_selected_fg[32];
     if (dark_mode) {
         g_strlcpy(sidebar_selected_bg, "rgba(255, 255, 255, 0.14)", sizeof(sidebar_selected_bg));
-        g_strlcpy(sidebar_selected_fg, "#ffffff", sizeof(sidebar_selected_fg));
+        g_strlcpy(sidebar_selected_fg, palette.fg, sizeof(sidebar_selected_fg));
     } else {
         g_strlcpy(sidebar_selected_bg, is_default_theme ? "#ffffff" : "rgba(0, 0, 0, 0.07)",
                   sizeof(sidebar_selected_bg));
-        g_strlcpy(sidebar_selected_fg, "#202124", sizeof(sidebar_selected_fg));
+        g_strlcpy(sidebar_selected_fg, palette.fg, sizeof(sidebar_selected_fg));
     }
 
     char *css = g_strdup_printf(
@@ -4502,7 +4502,7 @@ static void update_theme_colors(void) {
         "@define-color popover_bg_color %s;\n"
         "@define-color popover_fg_color %s;\n"
         "@define-color accent_bg_color %s;\n"
-        "@define-color accent_fg_color #ffffff;\n"
+        "@define-color accent_fg_color %s;\n"
         "\n"
         "/* Standard search entry selection */\n"
         "selection { background-color: @accent_bg_color; color: @accent_fg_color; }\n"
@@ -4641,8 +4641,8 @@ static void update_theme_colors(void) {
         "  color: inherit;"
         "}\n",
         /* @define-color values */
-        w_bg, w_fg, ch_bg, w_fg, h_bg, w_fg,
-        sidebar_bg, w_fg, popover_bg, w_fg, accent,
+        w_bg, w_fg, w_bg, w_fg, w_bg, w_fg,
+        sidebar_bg, w_fg, popover_bg, w_fg, accent, accent_fg,
         /* sidebar border (1) */
         palette.border,
         /* selected item colors (3) */
@@ -4652,10 +4652,25 @@ static void update_theme_colors(void) {
         /* popover row hover (1) */
         hover_color,
         /* tab bar (1) */
-        ch_bg,
+        w_bg,
         /* listview row:hover — last rule in CSS (1) */
         sidebar_hover
     );
+
+    if (!is_default_theme) {
+        /* Dialogs keep the colors of Adwaita otherwise */
+        char *dialog_css = g_strdup_printf(
+            "%s"
+            "@define-color accent_color %s;\n"
+            "@define-color dialog_bg_color %s;\n"
+            "@define-color dialog_fg_color %s;\n"
+            "@define-color card_bg_color %s;\n"
+            "@define-color card_fg_color %s;\n",
+            css, theme_color_readable(accent, palette.bg, palette.fg, 3.0),
+            palette.bg, palette.fg, palette.code_bg, palette.fg);
+        g_free(css);
+        css = dialog_css;
+    }
 
     gtk_css_provider_load_from_string(dynamic_theme_provider, css);
     g_free(css);
@@ -4664,6 +4679,8 @@ static void update_theme_colors(void) {
 static void on_style_manager_changed(AdwStyleManager *manager, GParamSpec *pspec, gpointer user_data) {
     (void)manager; (void)pspec; (void)user_data;
     apply_font_to_webview(NULL);
+    /* Colors inside of entries were adapted to the previous mode */
+    refresh_search_results();
 }
 
 /* Called whenever font family or size changes in the Appearance tab */
@@ -6099,7 +6116,7 @@ static AdwTabPage *create_new_tab(const char *title, gboolean select_it) {
 
         GdkRGBA bg_color;
         if (!gdk_rgba_parse(&bg_color, palette.bg)) {
-            gdk_rgba_parse(&bg_color, is_dark ? "#1e1e21" : "#ffffff");
+            gdk_rgba_parse(&bg_color, is_dark ? "#1e1e1e" : "#ffffff");
         }
         webkit_web_view_set_background_color(wv, &bg_color);
     }

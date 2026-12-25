@@ -57,6 +57,8 @@ typedef struct {
     const char *com;
     const char *pos;
     const char *string;
+    const char *code_bg;      /* code, info boxes and table headers */
+    const char *table_border;
 } dsl_theme_palette;
 
 void dict_render_get_theme_palette(const char *theme_name, int dark_mode, dsl_theme_palette *out_palette);

@@ -1,11 +1,11 @@
 #include "dict-render.h"
+#include "theme-palette.h"
 #include "resource-reader.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 #include <glib.h>
-#include "json-theme.h"
 
 typedef struct {
     char *str;
@@ -2131,215 +2131,6 @@ static void close_tag(StrBuf *b, const char *name, ActiveTag *active_tags, int *
     }
 }
 
-void dict_render_get_theme_palette(const char *theme_name, int dark_mode, dsl_theme_palette *out) {
-    /* Defaults */
-    out->fg = dark_mode ? "#e0e0e0" : "#222222";
-    out->bg = dark_mode ? "#1e1e21" : "#ffffff";
-    out->link = dark_mode ? "#42a7e3" : "#3c78d8";
-    out->accent = dark_mode ? "#d4a678" : "#e45649"; /* keyword */
-    out->border = dark_mode ? "#444444" : "#cccccc";
-    out->heading = out->fg;
-    out->trn = out->fg;
-    out->translit = dark_mode ? "#888888" : "#808080";
-    out->string = out->fg;
-    out->ex = dark_mode ? "#9ae59a" : "#1e8e3e";
-    out->com = out->fg;
-    out->pos = out->accent;
-
-    if (!theme_name) return;
-
-    /* Try JSON theme first */
-    json_theme_manager_init();
-    if (json_theme_get_palette_by_name(theme_name, out)) {
-        /* Add fixed fallbacks for things JSON won't override */
-        out->trn = out->fg;
-        out->com = out->fg;
-        out->ex = out->string;
-        out->pos = out->accent;
-        return;
-    }
-
-    /* ---------------- SOLARIZED ---------------- */
-    if (g_strcmp0(theme_name, "solarized") == 0) {
-        if (dark_mode) {
-            out->bg = "#002b36"; out->fg = "#839496";
-            out->accent = "#859900";             /* keywords */
-            out->heading = "#268bd2";
-            out->link = "#268bd2";
-            out->border = "#073642";
-            out->translit = "#586e75";
-            out->string = "#2aa198";             /* strings */
-        } else {
-            out->bg = "#fdf6e3"; out->fg = "#657b83";
-            out->accent = "#859900";
-            out->heading = "#268bd2";
-            out->link = "#268bd2";
-            out->border = "#eee8d5";
-            out->translit = "#93a1a1";
-            out->string = "#2aa198";
-        }
-
-    /* ---------------- DRACULA ---------------- */
-    } else if (g_strcmp0(theme_name, "dracula") == 0) {
-        if (dark_mode) {
-            out->bg = "#282a36"; out->fg = "#f8f8f2";
-            out->accent = "#ff79c6";             /* keyword */
-            out->heading = "#bd93f9";
-            out->link = "#8be9fd";
-            out->border = "#44475a";
-            out->translit = "#6272a4";
-            out->string = "#f1fa8c";             /* string */
-        } else {
-            out->bg = "#ffffff"; out->fg = "#282a36";
-            out->accent = "#ff79c6";
-            out->heading = "#6272a4";
-            out->link = "#22a2c9";
-            out->border = "#f1f2f8";
-            out->translit = "#6272a4";
-            out->string = "#50fa7b";             /* adapted string */
-        }
-
-    /* ---------------- NORD ---------------- */
-    } else if (g_strcmp0(theme_name, "nord") == 0) {
-        if (dark_mode) {
-            out->bg = "#2e3440"; out->fg = "#eceff4";
-            out->accent = "#81a1c1";             /* keywords (blue) */
-            out->heading = "#88c0d0";
-            out->link = "#81a1c1";
-            out->border = "#3b4252";
-            out->translit = "#4c566a";
-            out->string = "#a3be8c";             /* strings (green) */
-        } else {
-            out->bg = "#eceff4"; out->fg = "#2e3440";
-            out->accent = "#5e81ac";
-            out->heading = "#5e81ac";
-            out->link = "#81a1c1";
-            out->border = "#d8dee9";
-            out->translit = "#4c566a";
-            out->string = "#a3be8c";
-        }
-
-    /* ---------------- GRUVBOX ---------------- */
-    } else if (g_strcmp0(theme_name, "gruvbox") == 0) {
-        if (dark_mode) {
-            out->bg = "#282828"; out->fg = "#ebdbb2";
-            out->accent = "#fb4934";             /* keywords (red) */
-            out->heading = "#83a598";
-            out->link = "#458588";
-            out->border = "#3c3836";
-            out->translit = "#7c6f64";
-            out->string = "#b8bb26";             /* strings (green) */
-        } else {
-            out->bg = "#fbf1c7"; out->fg = "#3c3836";
-            out->accent = "#cc241d";
-            out->heading = "#076678";
-            out->link = "#af3a03";
-            out->border = "#ebdbb2";
-            out->translit = "#928374";
-            out->string = "#79740e";
-        }
-
-    /* ---------------- MONOKAI ---------------- */
-    } else if (g_strcmp0(theme_name, "monokai") == 0) {
-        if (dark_mode) {
-            out->bg = "#272822"; out->fg = "#f8f8f2";
-            out->accent = "#f92672";             /* keyword */
-            out->heading = "#66d9ef";
-            out->link = "#66d9ef";
-            out->border = "#3e3d32";
-            out->translit = "#75715e";
-            out->string = "#e6db74";             /* string */
-        } else {
-            out->bg = "#ffffff"; out->fg = "#272822";
-            out->accent = "#f92672";
-            out->heading = "#fd971f";
-            out->link = "#66d9ef";
-            out->border = "#f1f1f1";
-            out->translit = "#75715e";
-            out->string = "#e6db74";
-        }
-
-    /* ---------------- MATERIAL ---------------- */
-    } else if (g_strcmp0(theme_name, "material") == 0) {
-        if (dark_mode) {
-            out->bg = "#263238"; out->fg = "#eeffff";
-            out->accent = "#c792ea";             /* keyword (purple) */
-            out->heading = "#82aaff";
-            out->link = "#82aaff";
-            out->border = "#37474f";
-            out->translit = "#546e7a";
-            out->string = "#c3e88d";             /* string (green) */
-        } else {
-            out->bg = "#ffffff"; out->fg = "#263238";
-            out->accent = "#7c4dff";
-            out->heading = "#00bcd4";
-            out->link = "#03a9f4";
-            out->border = "#eceff1";
-            out->translit = "#90a4ae";
-            out->string = "#91b859";
-        }
-
-    /* ---------------- OCEAN (Material Ocean) ---------------- */
-    } else if (g_strcmp0(theme_name, "ocean") == 0) {
-        if (dark_mode) {
-            out->bg = "#0f111a"; out->fg = "#eeffff";
-            out->accent = "#c792ea";             /* keyword */
-            out->heading = "#82aaff";
-            out->link = "#89ddff";
-            out->border = "#1a1c25";
-            out->translit = "#546e7a";
-            out->string = "#c3e88d";             /* string */
-        } else {
-            out->bg = "#ffffff"; out->fg = "#0f111a";
-            out->accent = "#7c4dff";
-            out->heading = "#3498db";
-            out->link = "#3498db";
-            out->border = "#f1f2f6";
-            out->translit = "#95a5a6";
-            out->string = "#2ecc71";
-        }
-
-    /* ---------------- FOREST (custom but fixed semantics) ---------------- */
-    } else if (g_strcmp0(theme_name, "forest") == 0) {
-        if (dark_mode) {
-            out->bg = "#1b2b1b"; out->fg = "#ddeecc";
-            out->accent = "#ff6b6b";             /* keyword contrast */
-            out->heading = "#77bb77";
-            out->link = "#66aa99";
-            out->border = "#263626";
-            out->translit = "#5a7a5a";
-            out->string = "#88cc88";
-        } else {
-            out->bg = "#f0f5f0"; out->fg = "#1b2b1b";
-            out->accent = "#d7263d";
-            out->heading = "#228b22";
-            out->link = "#2e8b57";
-            out->border = "#e0e8e0";
-            out->translit = "#7a9a7a";
-            out->string = "#2e8b57";
-        }
-
-    /* ---------------- SEPIA ---------------- */
-    } else if (g_strcmp0(theme_name, "sepia") == 0) {
-        out->bg = "#f4ecd8"; out->fg = "#5d4a44";
-        out->accent = "#8c3b3b";                 /* keyword */
-        out->heading = "#5d4a44";
-        out->link = "#704214";
-        out->border = "#dad0b8";
-        out->translit = "#9c8b7a";
-        out->string = "#b58900";                 /* warm string */
-    }
-
-    /* Final consistency */
-    out->trn = out->fg;
-    out->com = out->fg;
-
-    if (theme_name && g_strcmp0(theme_name, "default") != 0) {
-        out->ex = out->string;
-        out->pos = out->accent;
-    }
-}
-
 static void transform_dictd_markup(GString *out, const char *text, size_t len) {
     if (len == 0) return;
     g_string_append(out, "<div class=\"dictd_article\">");
@@ -2413,16 +2204,12 @@ char* dict_render_shared_styles(int dark_mode, const char *theme_name, const cha
     // Map theme colors
     dsl_theme_palette palette;
     dict_render_get_theme_palette(theme_name, dark_mode, &palette);
+    dark_mode = theme_palette_is_dark(&palette);
 
     const char *bg_color = palette.bg;
     const char *body_color = palette.fg;
     
-    char lifted_link[64];
     const char *link_color = palette.link;
-    if (dark_mode && link_color && link_color[0] == '#') {
-        lift_hex_color_for_dark_theme(lifted_link, link_color, sizeof(lifted_link));
-        link_color = lifted_link;
-    }
     const char *heading_color = palette.heading;
     const char *pos_color = palette.pos;
     const char *border_color = palette.border;
@@ -2481,9 +2268,9 @@ char* dict_render_shared_styles(int dark_mode, const char *theme_name, const cha
         "  --paper-edge: "); buf_append_str(&b, paper_edge); buf_append_str(&b, ";\n"
         "  --paper-accent: "); buf_append_str(&b, paper_accent); buf_append_str(&b, ";\n"
         "  --fts-highlight: "); buf_append_str(&b, dark_mode ? "#ffd700" : "#ffeb3b"); buf_append_str(&b, ";\n"
-        "  --code-bg: "); buf_append_str(&b, dark_mode ? "#242424" : "#f5f5f5"); buf_append_str(&b, ";\n"
-        "  --code-fg: "); buf_append_str(&b, dark_mode ? "#ececec" : "#222222"); buf_append_str(&b, ";\n"
-        "  --table-border: "); buf_append_str(&b, dark_mode ? "#555555" : "#d0d0d0"); buf_append_str(&b, ";\n"
+        "  --code-bg: "); buf_append_str(&b, palette.code_bg); buf_append_str(&b, ";\n"
+        "  --code-fg: "); buf_append_str(&b, body_color); buf_append_str(&b, ";\n"
+        "  --table-border: "); buf_append_str(&b, palette.table_border); buf_append_str(&b, ";\n"
         "  --pill-bg: "); { char pbg[64]; if (dark_mode) darken_hex_color(pbg, link_color, sizeof(pbg), 0.55); else darken_hex_color(pbg, link_color, sizeof(pbg), 0.80); buf_append_str(&b, pbg); } buf_append_str(&b, ";\n"
         "  --pill-hover: "); { char phov[64]; if (dark_mode) darken_hex_color(phov, link_color, sizeof(phov), 0.72); else darken_hex_color(phov, link_color, sizeof(phov), 0.65); buf_append_str(&b, phov); } buf_append_str(&b, ";\n"
         "  --xdxf-num: "); buf_append_str(&b, dark_mode ? "#ff6b6b" : "#d32f2f"); buf_append_str(&b, ";\n"
@@ -2814,7 +2601,8 @@ char* dict_render_shared_styles(int dark_mode, const char *theme_name, const cha
         "  line-height: 1.5 !important;\n"
         "}\n"
     );
-    if (dark_mode) {
+    /* The boxes of wikis are made for a white page */
+    if (dark_mode || (theme_name && g_strcmp0(theme_name, "default") != 0)) {
         buf_append_str(&b,
             "/* MediaWiki/Wikipedia Dark Mode Overrides */\n"
             ".infobox, .vertical-navbox, .navbox, .sisterproject, .sister-project, .mw-sidebar, .sidebar, "
@@ -2829,17 +2617,17 @@ char* dict_render_shared_styles(int dark_mode, const char *theme_name, const cha
             ".year-navigation, .year-navigation td, .year-navigation th,\n"
             "table, tr, td, th, blockquote, .quotebox, .templatequote, .quote, .quote-box, .bq,\n"
             "div[style*=\"background-color\"], table[style*=\"background-color\"], td[style*=\"background-color\"], th[style*=\"background-color\"], blockquote[style*=\"background-color\"] {\n"
-            "  background-color: #242426 !important;\n"
-            "  background: #242426 !important;\n"
+            "  background-color: var(--code-bg) !important;\n"
+            "  background: var(--code-bg) !important;\n"
             "  color: var(--body-color) !important;\n"
-            "  border-color: #444446 !important;\n"
+            "  border-color: var(--table-border) !important;\n"
             "}\n"
             ".infobox th, .navbox th, .wikitable th, .navbox-title, .navbox-group, .infobox-header, "
             ".infobox-subheader, .infobox-above, .infobox-below, .infobox-title, .tocheader, "
             ".sidebar-title, .sidebar-heading, .sidebar-pretitle, .sidebar-above, .sidebar-below, "
             ".sidebar-list-title, .sidebar-list-title-c, .mwiki th, .vevent th, .plainlinks th {\n"
-            "  background-color: #2e2e32 !important;\n"
-            "  background: #2e2e32 !important;\n"
+            "  background-color: var(--code-bg) !important;\n"
+            "  background: var(--code-bg) !important;\n"
             "  color: var(--heading-color) !important;\n"
             "}\n"
             "/* Wikipedia Portal Current Events Layout Alignment */\n"
@@ -3012,6 +2800,7 @@ char* dsl_render_body_only(const char *dsl_text,
 
     dsl_theme_palette palette;
     dict_render_get_theme_palette(theme_name, dark_mode, &palette);
+    dark_mode = theme_palette_is_dark(&palette);
     const char *heading_color = palette.heading;
 
     if (format == DICT_FORMAT_MDX) {
@@ -3525,7 +3314,7 @@ loop_cleanup:
                  
                  // Transcription [t]...[/t]
                  else if (tag_len == 1 && tag[0] == 't') {
-                     const char *t_color = dark_mode ? "#9ae59a" : "#1e8e3e";
+                     const char *t_color = "var(--ex-color)";
                      if (!in_media) {
                          char start_html[128];
                          snprintf(start_html, sizeof(start_html), "<span style='color: %s; font-family: sans-serif;'>", t_color);
@@ -3572,7 +3361,7 @@ loop_cleanup:
 
                      if (!in_media) {
                          if (!has_space && tag_len > 0 && tag[0] != '/') {
-                             const char *trans_color = dark_mode ? "#9ae59a" : "#1e8e3e";
+                             const char *trans_color = "var(--ex-color)";
                              buf_append_str(&b, "<span style='color: ");
                              buf_append_str(&b, trans_color);
                              buf_append_str(&b, ";'>[");
@@ -3613,7 +3402,7 @@ loop_cleanup:
                 size_t end = i + 1;
                 while (end < length && dsl_text[end] != '>' && (end - i < 10)) end++;
                 if (end < length && dsl_text[end] == '>') {
-                    const char *sense_color = dark_mode ? "#9ae59a" : "#c90016";
+                    const char *sense_color = "var(--pos-color)";
                     buf_append_str(&b, "<b style='color: ");
                     buf_append_str(&b, sense_color);
                     buf_append_str(&b, ";'>&lt;");

@@ -68,6 +68,7 @@ srcs = [
   'src/startup-splash.c',
   'src/tray-icon.c',
   'src/json-theme.c',
+  'src/theme-palette.c',
   'src/dict-stardict-render.c'
 ] + engine_srcs
 
@@ -88,7 +89,7 @@ executable('diction-search-provider',
 
 executable('diction', srcs,
   include_directories: include_directories('src'),
-  dependencies: [ gtk_dep, adw_dep, webkit_dep, zlib_dep, json_dep, archive_dep, zstd_dep, lzma_dep, bz2_dep, lzo_dep, xml_dep, sqlite3_dep, soup_dep ],
+  dependencies: [ gtk_dep, adw_dep, webkit_dep, zlib_dep, json_dep, archive_dep, zstd_dep, lzma_dep, bz2_dep, lzo_dep, xml_dep, sqlite3_dep, soup_dep, meson.get_compiler('c').find_library('m', required: false) ],
   install: true,
 )
 

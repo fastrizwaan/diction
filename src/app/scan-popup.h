@@ -24,3 +24,7 @@ void scan_popup_show_for_word(const char *word);
 
 /* Manually trigger a scan of the current clipboard content. */
 void scan_popup_trigger_manual(void);
+
+/* The selected text, or else the copied text, when the display is X11; NULL
+ * otherwise. Waits for it, for use without a window. */
+char *scan_popup_read_selection_x11(void);

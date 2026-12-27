@@ -55,19 +55,21 @@ Diction leverages modern Wayland-compatible APIs to register global system-wide 
 Historically, global shortcuts on Linux relied on insecure X11 keyloggers. Wayland strictly forbids applications from globally listening to keystrokes. 
 To bypass this limitation securely, Diction uses the `org.freedesktop.portal.GlobalShortcuts` DBus API (XDG Desktop Portal).
 1. Diction requests the creation of a global shortcut session.
-2. It requests to bind a specific hotkey (e.g., `Super+Alt+L`).
+2. It requests to bind a specific hotkey (`Super+Alt+L`). The desktop shows a dialog the first time.
 3. The desktop environment handles the keystroke listening globally. When the user presses the combination, the compositor sends an `Activated` DBus signal back to Diction.
+
+This is off until the user turns on **Look Up Selected Text** in Preferences. It is saved as on only once the desktop has confirmed the shortcut; closing the dialog, or leaving it unanswered, turns it off again. So the dialog never shows by itself at a later start. The desktop refuses the AppImage, which has no app id, so the switch is hidden there.
 
 When triggered, Diction can be configured to instantly parse the current clipboard or pop the main window to the foreground, allowing dictionary access from anywhere in the OS without relying on the mouse.
 
 ### Manual Fallback (CLI & Custom Shortcuts)
 Because the XDG Desktop Portal API for global shortcuts is relatively new, some desktop environments may not support it flawlessly. 
 
-As a robust fallback, Diction supports a `--scan` command-line argument. Executing `diction --scan` will instantly spawn or signal the existing Diction instance, fetch the current clipboard content using system utilities (`wl-paste` or `xclip`), and display the definition in the popup window.
+As a robust fallback, Diction supports a `--scan` command-line argument. Executing `diction --scan` will instantly spawn or signal the existing Diction instance, fetch the current clipboard content (with `wl-paste` on Wayland), and display the definition in the popup window.
 
 Users can bind this command directly to their desktop environment's native keyboard shortcut system (e.g., in KDE Plasma, XFCE, Cinnamon, or GNOME):
 
 - **Native/Host Installations**: The Diction UI provides an "Apply Shortcut" button that natively configures GNOME's `gsettings` via the C API to bind `Super+Alt+L` to the absolute execution path (e.g., `/usr/local/bin/diction --scan`).
 - **Flatpak Installations**: Because Flatpak strict sandboxing blocks direct host `dconf` manipulation, the UI intelligently detects the sandbox and transforms the GNOME setup button into a "Copy Command" button. This copies `flatpak run io.github.fastrizwaan.diction --scan` to the user's clipboard, allowing them to effortlessly paste it into their host system's shortcut settings.
 
-*Note on Wayland Security*: Wayland strictly forbids background applications from reading the clipboard natively. To bypass this when triggered via a global shortcut, Diction synchronously shells out to `wl-paste` (or `xclip` on X11). If Diction detects that it already owns the clipboard selection, it intelligently skips this external bypass to avoid Wayland deadlocks.
+*Note on Wayland Security*: Wayland strictly forbids background applications from reading the clipboard natively. To bypass this when triggered via a global shortcut, Diction synchronously shells out to `wl-paste`. On X11 GTK reads the selection itself. If Diction detects that it already owns the clipboard selection, it intelligently skips this external bypass to avoid Wayland deadlocks.

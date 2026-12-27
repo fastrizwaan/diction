@@ -296,6 +296,72 @@ static gboolean delayed_clipboard_read_cb(gpointer data) {
     return G_SOURCE_CONTINUE;
 }
 
+/* Only Wayland keeps the selection from windows without focus. On X11 GTK can
+ * always read it, so neither wl-paste nor a wait for focus is needed. */
+static gboolean display_is_x11(GdkDisplay *display) {
+    return display && g_str_has_prefix(G_OBJECT_TYPE_NAME(display), "GdkX11");
+}
+
+static gboolean clipboard_has_text(GdkClipboard *clipboard) {
+    GdkContentFormats *formats = gdk_clipboard_get_formats(clipboard);
+    return gdk_content_formats_contain_gtype(formats, G_TYPE_STRING) ||
+           gdk_content_formats_contain_mime_type(formats, "text/plain;charset=utf-8") ||
+           gdk_content_formats_contain_mime_type(formats, "text/plain");
+}
+
+/* Right after the start GTK doesn't know yet what the clipboards hold, and
+ * reading fails: wait up to a second for it. */
+static gboolean x11_read_poll(gpointer data) {
+    gint *attempts = data;
+    gboolean last = attempts && ++(*attempts) >= 20;
+    if (!primary_clipboard || !regular_clipboard) return G_SOURCE_REMOVE;
+    if (clipboard_has_text(primary_clipboard)) {
+        gdk_clipboard_read_text_async(primary_clipboard, NULL, on_clipboard_read,
+                                      GINT_TO_POINTER(SCAN_READ_MANUAL_PRIMARY));
+        return G_SOURCE_REMOVE;
+    }
+    /* Copied text is only used when nothing is selected, so first give the
+     * selection some time to show up. */
+    if (clipboard_has_text(regular_clipboard) && attempts && *attempts >= 4) {
+        read_regular_clipboard_manual();
+        return G_SOURCE_REMOVE;
+    }
+    return last ? G_SOURCE_REMOVE : G_SOURCE_CONTINUE;
+}
+
+typedef struct {
+    char *text;
+    gboolean done;
+} SelectionRead;
+
+static void on_selection_read(GObject *source, GAsyncResult *res, gpointer user_data) {
+    SelectionRead *read = user_data;
+    read->text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), res, NULL);
+    read->done = TRUE;
+}
+
+char *scan_popup_read_selection_x11(void) {
+    if (!gtk_init_check() || !display_is_x11(gdk_display_get_default())) return NULL;
+
+    GdkDisplay *display = gdk_display_get_default();
+    GdkClipboard *clipboards[] = { gdk_display_get_primary_clipboard(display),
+                                   gdk_display_get_clipboard(display) };
+    char *text = NULL;
+    for (guint i = 0; i < G_N_ELEMENTS(clipboards) && !text; i++) {
+        gint64 end = g_get_monotonic_time() + 300 * 1000;
+        while (!clipboard_has_text(clipboards[i]) && g_get_monotonic_time() < end) {
+            if (!g_main_context_iteration(NULL, FALSE)) g_usleep(5000);
+        }
+        if (!clipboard_has_text(clipboards[i])) continue;
+        SelectionRead read = {0};
+        gdk_clipboard_read_text_async(clipboards[i], NULL, on_selection_read, &read);
+        while (!read.done) g_main_context_iteration(NULL, TRUE);
+        if (read.text && *read.text) text = read.text;
+        else g_free(read.text);
+    }
+    return text;
+}
+
 void scan_popup_trigger_manual(void) {
     g_debug("scan_popup_trigger_manual() called.");
     
@@ -305,14 +371,19 @@ void scan_popup_trigger_manual(void) {
     gboolean we_own_primary = primary_clipboard && gdk_clipboard_get_content(primary_clipboard);
     gboolean we_own_clipboard = regular_clipboard && gdk_clipboard_get_content(regular_clipboard);
 
+    if (display_is_x11(gdk_display_get_default())) {
+        if (x11_read_poll(NULL)) {
+            g_timeout_add_full(G_PRIORITY_DEFAULT, 50, x11_read_poll, g_new0(gint, 1), g_free);
+        }
+        return;
+    }
+
     if (!we_own_primary && !we_own_clipboard) {
         /* Without a data-control protocol wl-paste waits for keyboard focus,
          * which may never come, so bound each attempt. */
         static const char *const commands[] = {
             "timeout 1 wl-paste -n -p",
             "timeout 1 wl-paste -n",
-            "timeout 1 xclip -o -selection primary",
-            "timeout 1 xclip -o -selection clipboard",
         };
         for (gsize i = 0; i < G_N_ELEMENTS(commands) && !text; i++) {
             gchar *std_out = NULL;
@@ -328,7 +399,7 @@ void scan_popup_trigger_manual(void) {
     }
 
     if (text) {
-        g_debug("Got text from wl-paste/xclip: '%s'", text);
+        g_debug("Got text from wl-paste: '%s'", text);
         (void)scan_popup_try_show_for_word(text);
         g_free(text);
         return;

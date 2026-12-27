@@ -18,6 +18,11 @@ char* dict_cache_dir_path(void);
 /* SHA1 key naming every cache artifact of a dictionary (caller must g_free). */
 char* dict_cache_key_for(const char *original_path);
 
+/* The file name of a dictionary installed with Diction, else NULL. Only the end of the
+ * path counts: the start differs between packages (/app/share, /app/extra/diction/share),
+ * and each time an AppImage is started. */
+const char *dict_cache_bundled_file(const char *path);
+
 /* Directory where a dictionary's resources are extracted (caller must g_free). */
 char* dict_cache_resource_dir_for(const char *original_path);
 

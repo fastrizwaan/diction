@@ -1094,6 +1094,7 @@ AppSettings* settings_load(void) {
     settings->close_to_tray = FALSE;
     settings->scan_popup_delay_ms = 500;
     settings->scan_modifier_key = g_strdup("none");
+    settings->global_shortcut_enabled = FALSE;
     settings->global_shortcut = g_strdup("");
     settings->wiki_enabled = TRUE;
     settings->wiki_on_top = FALSE;
@@ -1203,6 +1204,11 @@ AppSettings* settings_load(void) {
         g_free(settings->scan_modifier_key);
         settings->scan_modifier_key = g_strdup(scan_modifier_key);
     }
+    /* Up to 0.1.0 it was always on: keep it for those who allowed it. Those who
+     * didn't are asked one last time. */
+    settings->global_shortcut_unanswered = !json_object_has_member(obj, "global_shortcut_enabled");
+    settings->global_shortcut_enabled =
+        json_object_get_boolean_member_with_default(obj, "global_shortcut_enabled", TRUE);
     const char *global_shortcut = json_string_member_or_null(obj, "global_shortcut");
     if (global_shortcut) {
         g_free(settings->global_shortcut);
@@ -1326,17 +1332,6 @@ AppSettings* settings_load(void) {
     return settings;
 }
 
-#define BUNDLED_DICTIONARIES_DIR "/diction/dictionaries/"
-
-/* The file name of a dictionary installed with Diction, else NULL. Only the end of the
- * path counts: the start differs between packages (/app/share, /app/extra/diction/share). */
-static const char *bundled_dictionary_file(const char *path) {
-    const char *file = path ? g_strrstr(path, BUNDLED_DICTIONARIES_DIR) : NULL;
-    if (!file) return NULL;
-    file += strlen(BUNDLED_DICTIONARIES_DIR);
-    return ends_with_ci(file, ".dsl.dz") && !strchr(file, '/') ? file : NULL;
-}
-
 static void dict_config_move(AppSettings *settings, DictConfig *cfg, const char *path) {
     char *id = settings_make_dictionary_id(path);
     for (guint i = 0; i < settings->dictionary_groups->len; i++) {
@@ -1380,14 +1375,14 @@ static void settings_add_bundled_dictionaries(AppSettings *settings) {
         const char *file;
         while (dir && (file = g_dir_read_name(dir))) {
             char *path = g_build_filename(dir_path, file, NULL);
-            gboolean listed = !bundled_dictionary_file(path);
+            gboolean listed = !dict_cache_bundled_file(path);
             for (guint j = 0; j < settings->ignored_dictionary_paths->len && !listed; j++) {
                 const char *ignored = g_ptr_array_index(settings->ignored_dictionary_paths, j);
-                listed = g_strcmp0(bundled_dictionary_file(ignored), file) == 0;
+                listed = g_strcmp0(dict_cache_bundled_file(ignored), file) == 0;
             }
             for (guint j = 0; j < settings->dictionaries->len && !listed; j++) {
                 DictConfig *cfg = g_ptr_array_index(settings->dictionaries, j);
-                listed = g_strcmp0(bundled_dictionary_file(cfg->path), file) == 0;
+                listed = g_strcmp0(dict_cache_bundled_file(cfg->path), file) == 0;
                 if (listed && !g_file_test(cfg->path, G_FILE_TEST_EXISTS)) {
                     dict_config_move(settings, cfg, path);
                     modified = TRUE;
@@ -1531,6 +1526,8 @@ void settings_save(AppSettings *settings) {
         settings->scan_popup_delay_ms > 0 ? settings->scan_popup_delay_ms : 500);
     json_object_set_string_member(root, "scan_modifier_key",
         settings->scan_modifier_key ? settings->scan_modifier_key : "none");
+    json_object_set_boolean_member(root, "global_shortcut_enabled",
+        settings->global_shortcut_enabled && !settings->global_shortcut_unanswered);
     json_object_set_string_member(root, "global_shortcut",
         settings->global_shortcut ? settings->global_shortcut : "");
     json_object_set_boolean_member(root, "wiki_enabled", settings->wiki_enabled);
@@ -1993,7 +1990,7 @@ void settings_remove_dictionary(AppSettings *settings, const char *id) {
             char *managed_dir = get_dictionary_data_dir();
             gboolean managed_payload = path_is_inside_dir(cfg->path, managed_dir);
             gboolean hidden_from_watch_dirs = (settings_path_is_in_directory_list(settings, cfg->path) &&
-                                               !managed_payload) || bundled_dictionary_file(cfg->path);
+                                               !managed_payload) || dict_cache_bundled_file(cfg->path);
             gboolean delete_payload = managed_payload &&
                                       (g_strcmp0(cfg->source, "manual") == 0 ||
                                        g_strcmp0(cfg->source, "imported") == 0);

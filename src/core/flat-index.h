@@ -45,6 +45,9 @@ FlatIndex* flat_index_open(const char *db_path);
 
 /* Get a metadata value from the index. Returns NULL if not found. */
 const char* flat_index_get_metadata(const FlatIndex *idx, const char *key);
+/* The path the index was built from is stored in it. Call this after opening the index
+ * when the dictionary may have moved since: a bundled one does with every AppImage start. */
+void flat_index_set_source_path(FlatIndex *idx, const char *path);
 const void* flat_index_get_metadata_blob(const FlatIndex *idx, const char *key, size_t *out_len);
 
 /* Get the headword at a specific position. Caller must free the returned string. */

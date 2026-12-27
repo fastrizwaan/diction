@@ -5778,6 +5778,34 @@ static void on_global_shortcut_activated(const char *activation_token, gpointer 
     scan_popup_trigger_manual();
 }
 
+static void on_global_shortcut_answer(GlobalShortcutAnswer answer, gpointer user_data) {
+    (void)user_data;
+    if (!app_settings) return;
+    /* Once allowed, only the user turns it off, not a problem of the desktop */
+    if (answer == GLOBAL_SHORTCUT_DECLINED ||
+        (answer == GLOBAL_SHORTCUT_FAILED && app_settings->global_shortcut_unanswered)) {
+        app_settings->global_shortcut_enabled = FALSE;
+    }
+    app_settings->global_shortcut_unanswered = FALSE;
+    settings_save(app_settings);
+    settings_dialog_update_global_shortcut();
+}
+
+void update_global_shortcut(void) {
+    if (g_getenv("DICTION_APPDIR")) {
+        return; /* the desktop refuses AppImages: they have no app id */
+    }
+    if (app_settings && app_settings->global_shortcut_enabled) {
+        if (app_settings->global_shortcut_unanswered) {
+            /* Saves it as off, so that a dialog left unanswered doesn't come back either */
+            settings_save(app_settings);
+        }
+        global_shortcut_setup(on_global_shortcut_activated, on_global_shortcut_answer, NULL);
+    } else {
+        global_shortcut_destroy();
+    }
+}
+
 static void scan_word_callback(const char *word) {
     if (!word || !*word || !main_window || !search_entry) {
         return;
@@ -6414,7 +6442,7 @@ static void create_main_window(GtkApplication *app) {
 
     apply_font_to_webview(NULL);
 
-    global_shortcut_setup(on_global_shortcut_activated, NULL);
+    update_global_shortcut();
 }
 
 static void on_activate(GtkApplication *app, gpointer user_data) {
@@ -6785,9 +6813,22 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    /* The AppImage's libraries find their files from its own folder */
+    const char *appdir = getenv("DICTION_APPDIR");
+    char *gui_path_word = NULL;
+    if (appdir) {
+        if (gui_path) {
+            gui_path_word = (char *)gui_path;
+            gui_path = g_canonicalize_filename(gui_path, NULL);
+        }
+        if (g_chdir(appdir) != 0) {
+            g_warning("Can't open the folder %s", appdir);
+        }
+    }
+
     if (force_cli && trigger_scan_cli && !cli_query) {
         static const char *const commands[] = {
-            "wl-paste -p", "wl-paste", "xclip -o -selection primary", "xclip -o -selection clipboard"
+            "timeout 1 wl-paste -p", "timeout 1 wl-paste"
         };
         for (guint i = 0; i < G_N_ELEMENTS(commands) && !cli_query; i++) {
             gchar *std_out = NULL;
@@ -6795,6 +6836,9 @@ int main(int argc, char *argv[]) {
                 cli_query = g_steal_pointer(&std_out);
             }
             g_free(std_out);
+        }
+        if (!cli_query) {
+            cli_query = scan_popup_read_selection_x11();
         }
 
         if (cli_query) {
@@ -6809,7 +6853,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (force_cli && !cli_query && gui_path) {
-        cli_query = (char *)gui_path; /* asked to search for it after all */
+        cli_query = gui_path_word ? gui_path_word : (char *)gui_path; /* asked to search for it after all */
     }
     if (force_cli && cli_query) {
         int ret = run_cli_search(cli_query, in_dict);

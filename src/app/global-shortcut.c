@@ -4,7 +4,7 @@
 #include <stdio.h>
 
 #define GLOBAL_SHORTCUT_ID "diction-scan-shortcut"
-#define GLOBAL_SHORTCUT_TRIGGER "Super+Alt+L"
+#define GLOBAL_SHORTCUT_TRIGGER "LOGO+ALT+l" /* names from the XDG shortcuts specification */
 
 typedef enum {
     PORTAL_REQUEST_CREATE_SHORTCUT_SESSION = 1,
@@ -17,6 +17,7 @@ static guint global_shortcut_signal_sub_id = 0;
 static guint global_shortcut_create_response_sub_id = 0;
 static guint global_shortcut_bind_response_sub_id = 0;
 static GlobalShortcutActivatedCallback activation_callback = NULL;
+static GlobalShortcutAnswerCallback answer_callback = NULL;
 static gpointer activation_user_data = NULL;
 
 static void dbus_global_shortcut_activated(GDBusConnection *connection,
@@ -101,6 +102,13 @@ static void global_shortcut_request_response(GDBusConnection *connection,
                                              GVariant *parameters,
                                              gpointer user_data);
 
+static void global_shortcut_failed(GlobalShortcutAnswer answer) {
+    global_shortcut_destroy();
+    if (answer_callback) {
+        answer_callback(answer, activation_user_data);
+    }
+}
+
 static void global_shortcut_call_done(GObject *source_object, GAsyncResult *res, gpointer user_data) {
     const char *method = user_data;
     GError *err = NULL;
@@ -108,6 +116,10 @@ static void global_shortcut_call_done(GObject *source_object, GAsyncResult *res,
     if (err) {
         g_warning("Global shortcut portal %s call failed: %s", method ? method : "unknown", err->message);
         g_error_free(err);
+        /* Not when it was given back in the meantime */
+        if (global_shortcut_create_response_sub_id != 0 || global_shortcut_bind_response_sub_id != 0) {
+            global_shortcut_failed(GLOBAL_SHORTCUT_FAILED);
+        }
         return;
     }
 
@@ -209,6 +221,9 @@ static void global_shortcut_request_response(GDBusConnection *connection,
         if (results) {
             g_variant_unref(results);
         }
+        /* GNOME answers 2 when its dialog is closed, not 1 ("cancelled") */
+        global_shortcut_failed(kind == PORTAL_REQUEST_BIND_SHORTCUTS
+                               ? GLOBAL_SHORTCUT_DECLINED : GLOBAL_SHORTCUT_FAILED);
         return;
     }
 
@@ -216,6 +231,8 @@ static void global_shortcut_request_response(GDBusConnection *connection,
         const char *session_handle = NULL;
         if (!results || !g_variant_lookup(results, "session_handle", "&s", &session_handle)) {
             g_warning("Global shortcut portal did not return a session_handle");
+            g_clear_pointer(&results, g_variant_unref);
+            global_shortcut_failed(GLOBAL_SHORTCUT_FAILED);
         } else {
             g_free(global_shortcut_session_handle);
             global_shortcut_session_handle = g_strdup(session_handle);
@@ -227,7 +244,7 @@ static void global_shortcut_request_response(GDBusConnection *connection,
                                                        "org.freedesktop.portal.GlobalShortcuts",
                                                        "Activated",
                                                        "/org/freedesktop/portal/desktop",
-                                                       global_shortcut_session_handle,
+                                                       NULL, /* arg0 is an object path, which can't be matched here */
                                                        G_DBUS_SIGNAL_FLAGS_NONE,
                                                        dbus_global_shortcut_activated,
                                                        NULL,
@@ -236,6 +253,8 @@ static void global_shortcut_request_response(GDBusConnection *connection,
 
             bind_global_shortcut();
         }
+    } else if (answer_callback) {
+        answer_callback(GLOBAL_SHORTCUT_ALLOWED, activation_user_data);
     }
 
     if (results) {
@@ -243,8 +262,10 @@ static void global_shortcut_request_response(GDBusConnection *connection,
     }
 }
 
-void global_shortcut_setup(GlobalShortcutActivatedCallback callback, gpointer user_data) {
+void global_shortcut_setup(GlobalShortcutActivatedCallback callback,
+                           GlobalShortcutAnswerCallback answered, gpointer user_data) {
     activation_callback = callback;
+    answer_callback = answered;
     activation_user_data = user_data;
 
     if (global_shortcut_conn) {
@@ -253,6 +274,7 @@ void global_shortcut_setup(GlobalShortcutActivatedCallback callback, gpointer us
 
     global_shortcut_conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
     if (!global_shortcut_conn) {
+        global_shortcut_failed(GLOBAL_SHORTCUT_FAILED);
         return;
     }
 

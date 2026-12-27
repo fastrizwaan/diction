@@ -42,6 +42,8 @@ typedef struct {
     gboolean close_to_tray;       // Close to tray instead of quitting
     int      scan_popup_delay_ms; // Debounce delay (default 500)
     char    *scan_modifier_key;   // "none", "ctrl", "alt", "meta"
+    gboolean global_shortcut_enabled; // Ask the desktop for the shortcut that scans the selection
+    gboolean global_shortcut_unanswered; // Not allowed by the user yet, so saved as off
     char    *global_shortcut;     // Shortcut key string (e.g. "<Ctrl>F12")
     gboolean wiki_enabled;        // Include online wiki (Wikipedia) results
     gboolean wiki_on_top;         // Show wiki results above dictionaries instead of below
@@ -65,6 +67,8 @@ GtkWidget* settings_dialog_new(GtkWindow *parent, AppSettings *settings,
 void settings_dialog_set_font_callback(GtkWidget *dialog_widget,
                                        void (*cb)(void *), void *user_data);
 void settings_dialog_run(GtkWidget *dialog);
+/* Shows the setting again after it changed outside of the dialog */
+void settings_dialog_update_global_shortcut(void);
 #endif
 
 // Helper functions

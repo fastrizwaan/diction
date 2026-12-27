@@ -2367,6 +2367,26 @@ static void on_system_switch_action(GtkSwitch *sw, GParamSpec *pspec, SettingsDi
     }
 }
 
+/* The row of the open dialog, if any */
+static AdwSwitchRow *global_shortcut_row = NULL;
+static AppSettings *global_shortcut_row_settings = NULL;
+
+static void on_global_shortcut_row_changed(AdwSwitchRow *row, GParamSpec *pspec, SettingsDialogData *data) {
+    (void)pspec;
+    gboolean active = adw_switch_row_get_active(row);
+    if (data->settings->global_shortcut_enabled == active) return;
+    data->settings->global_shortcut_enabled = active;
+    data->settings->global_shortcut_unanswered = active;
+    settings_save(data->settings);
+    update_global_shortcut();
+}
+
+void settings_dialog_update_global_shortcut(void) {
+    if (global_shortcut_row && !global_shortcut_row_settings->global_shortcut_enabled) {
+        adw_switch_row_set_active(global_shortcut_row, FALSE);
+    }
+}
+
 static void on_scan_modifier_row_changed(AdwComboRow *row, GParamSpec *pspec, SettingsDialogData *data) {
     (void)pspec;
     const char *values[] = {"none", "ctrl", "alt", "meta"};
@@ -2414,7 +2434,16 @@ static void on_render_style_row_changed(AdwComboRow *row, GParamSpec *pspec, Set
 static void on_copy_flatpak_command_clicked(GtkButton *btn, gpointer user_data) {
     (void)user_data;
     GdkClipboard *clip = gdk_display_get_clipboard(gdk_display_get_default());
-    gdk_clipboard_set_text(clip, "flatpak run io.github.fastrizwaan.diction --scan");
+    const char *appimage = g_getenv("DICTION_APPDIR") ? g_getenv("APPIMAGE") : NULL;
+    if (appimage) {
+        char *quoted = g_shell_quote(appimage);
+        char *command = g_strconcat(quoted, " --scan", NULL);
+        gdk_clipboard_set_text(clip, command);
+        g_free(command);
+        g_free(quoted);
+    } else {
+        gdk_clipboard_set_text(clip, "flatpak run io.github.fastrizwaan.diction --scan");
+    }
     gtk_button_set_label(btn, "Copied!");
 }
 
@@ -2808,10 +2837,17 @@ GtkWidget* settings_dialog_new(GtkWindow *parent, AppSettings *settings,
     adw_preferences_group_set_description(shortcut_group, "Launch Diction or trigger Scan Popup anywhere");
     adw_preferences_page_add(system_page, shortcut_group);
 
-    AdwActionRow *xdg_row = ADW_ACTION_ROW(adw_action_row_new());
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(xdg_row), "XDG Desktop Portal");
-    adw_action_row_set_subtitle(xdg_row, "Super+Alt+L (Managed automatically by Wayland compositor)");
-    adw_preferences_group_add(shortcut_group, GTK_WIDGET(xdg_row));
+    AdwSwitchRow *portal_row = ADW_SWITCH_ROW(adw_switch_row_new());
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(portal_row), "Look Up Selected Text");
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(portal_row),
+        "Super+Alt+L while Diction is running. Your desktop asks you to allow it.");
+    adw_switch_row_set_active(portal_row, settings->global_shortcut_enabled);
+    g_signal_connect(portal_row, "notify::active", G_CALLBACK(on_global_shortcut_row_changed), data);
+    g_set_weak_pointer(&global_shortcut_row, portal_row);
+    global_shortcut_row_settings = settings;
+    /* The desktop refuses programs it has no app id for */
+    gtk_widget_set_visible(GTK_WIDGET(portal_row), !g_getenv("DICTION_APPDIR"));
+    adw_preferences_group_add(shortcut_group, GTK_WIDGET(portal_row));
 
     AdwActionRow *gnome_row = ADW_ACTION_ROW(adw_action_row_new());
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(gnome_row), "GNOME Legacy Fallback");
@@ -2821,7 +2857,8 @@ GtkWidget* settings_dialog_new(GtkWindow *parent, AppSettings *settings,
     gtk_widget_set_valign(gnome_btn, GTK_ALIGN_CENTER);
     gtk_widget_add_css_class(gnome_btn, "pill");
     
-    if (g_file_test("/.flatpak-info", G_FILE_TEST_EXISTS)) {
+    /* An AppImage can't change the desktop's settings: it brings its own GLib */
+    if (g_file_test("/.flatpak-info", G_FILE_TEST_EXISTS) || g_getenv("DICTION_APPDIR")) {
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(gnome_row), "Custom Shortcut Command");
         adw_action_row_set_subtitle(gnome_row, "Paste into your system's Keyboard Settings");
         gtk_button_set_label(GTK_BUTTON(gnome_btn), "Copy Command");

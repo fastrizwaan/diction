@@ -308,6 +308,11 @@ const char* flat_index_get_metadata(const FlatIndex *idx, const char *key) {
     return g_bytes_get_data(b, NULL);
 }
 
+void flat_index_set_source_path(FlatIndex *idx, const char *path) {
+    if (!idx || !idx->metadata || !path) return;
+    g_hash_table_insert(idx->metadata, g_strdup("source_path"), g_bytes_new(path, strlen(path) + 1));
+}
+
 const void* flat_index_get_metadata_blob(const FlatIndex *idx, const char *key, size_t *out_len) {
     if (!idx || !idx->metadata || !key) return NULL;
     GBytes *b = g_hash_table_lookup(idx->metadata, key);

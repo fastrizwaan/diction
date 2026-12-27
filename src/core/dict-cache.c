@@ -29,6 +29,16 @@ char* dict_cache_dir_path(void) {
     return g_build_filename(base, "diction", "dicts", NULL);
 }
 
+const char *dict_cache_bundled_file(const char *path) {
+    static const char dir[] = "/diction/dictionaries/";
+    const char *file = path ? g_strrstr(path, dir) : NULL;
+    if (!file) return NULL;
+    file += strlen(dir);
+    gsize len = strlen(file);
+    return len > 7 && g_ascii_strcasecmp(file + len - 7, ".dsl.dz") == 0 && !strchr(file, '/')
+        ? file : NULL;
+}
+
 char* dict_cache_key_for(const char *original_path) {
     char *canonical = NULL;
     if (original_path && original_path[0] == '~') {
@@ -39,10 +49,13 @@ char* dict_cache_key_for(const char *original_path) {
         canonical = g_canonicalize_filename(original_path ? original_path : "", NULL);
     }
 
-    char *versioned = g_strdup_printf("v%d:%s", DICT_CACHE_LAYOUT_VERSION, canonical);
+    /* An AppImage is in another folder each time */
+    const char *bundled = g_getenv("DICTION_APPDIR") ? dict_cache_bundled_file(canonical) : NULL;
+    char *versioned = g_strdup_printf("v%d:%s", DICT_CACHE_LAYOUT_VERSION,
+                                      bundled ? bundled : canonical);
     /* Files that come in a Flatpak are all dated 1970, so their date never shows an update */
     struct stat st;
-    if (stat(canonical, &st) == 0 && st.st_mtime <= 1) {
+    if (stat(canonical, &st) == 0 && (bundled || st.st_mtime <= 1)) {
         char *sized = g_strdup_printf("%s:%" G_GINT64_FORMAT, versioned, (gint64)st.st_size);
         g_free(versioned);
         versioned = sized;

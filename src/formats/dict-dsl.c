@@ -253,6 +253,7 @@ DictMmap* dict_mmap_open(const char *path, volatile gint *cancel_flag, gint expe
                 DictMmap *dict = g_new0(DictMmap, 1);
                 dict->fd = -1;
                 dict->index = idx;
+                flat_index_set_source_path(idx, path);
             dict->source_dir = g_path_get_dirname(path);
 
             /* Get metadata from index if available */

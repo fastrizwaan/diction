@@ -279,8 +279,14 @@ static gboolean handle_get_result_metas(
                                 size_t def_len = 0;
                                 const char *def = dict_get_definition(curr->dict, entry, &def_len, &to_free);
                                 if (def) {
-                                    char *text = curr->format == DICT_FORMAT_DSL ? strip_dsl_markup(def) : NULL;
-                                    clean_snippet = create_snippet(text ? text : def, 150);
+                                    /* It points into the dictionary, which goes on after the entry */
+                                    char *text = g_strndup(def, def_len);
+                                    if (curr->format == DICT_FORMAT_DSL) {
+                                        char *plain = strip_dsl_markup(text);
+                                        g_free(text);
+                                        text = plain;
+                                    }
+                                    clean_snippet = create_snippet(text, 150);
                                     g_free(text);
                                     snippet = clean_snippet;
                                 }

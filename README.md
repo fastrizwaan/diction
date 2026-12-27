@@ -18,7 +18,7 @@ Diction is a dictionary app for Linux, made with GTK 4 and libadwaita. It comes 
 - **Full-text search** inside the definitions.
 - **Pictures and pronunciations**, when a dictionary has them.
 - **Look up words from other apps.** Select or copy a word, and a small window shows its definition.
-- **GNOME search.** Type a word in the overview to see what it means.
+- **GNOME search.** Type a word in the overview to see what it means. For the Flatpak, turn Diction on in **Settings → Search** first.
 - **Favorites, history and random words.**
 - **Light and dark style**, with hundreds of color themes.
 

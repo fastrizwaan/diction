@@ -5,9 +5,12 @@
 #include <string.h>
 #include <unistd.h>
 #include <sqlite3.h>
+#include <errno.h>
+#include <glib/gstdio.h>
 
 struct DictCacheBuilder {
-    char *cache_path;
+    char *cache_path; /* final destination */
+    char *tmp_path;   /* written here, renamed by finalize */
     FILE *file;
     FILE *defs_file;
     DictCacheHeader header;
@@ -17,15 +20,27 @@ struct DictCacheBuilder {
 };
 
 DictCacheBuilder* dict_cache_builder_new(const char *cache_path, uint64_t entry_count) {
-    FILE *f = fopen(cache_path, "wb");
-    if (!f) return NULL;
+    char *tmp_path = dict_cache_temp_path_for(cache_path);
+    FILE *f = fopen(tmp_path, "wb");
+    if (!f) {
+        g_free(tmp_path);
+        return NULL;
+    }
 
     DictCacheBuilder *b = g_new0(DictCacheBuilder, 1);
     b->cache_path = g_strdup(cache_path);
+    b->tmp_path = tmp_path;
     b->file = f;
-    b->defs_file = tmpfile();
+    /* Next to the cache rather than in /tmp, which is often held in memory. */
+    char *defs_path = g_strconcat(tmp_path, ".defs", NULL);
+    b->defs_file = fopen(defs_path, "w+b");
+    g_unlink(defs_path);
+    g_free(defs_path);
     if (!b->defs_file) {
         fclose(f);
+        g_unlink(tmp_path);
+        g_free(tmp_path);
+        g_free(b->cache_path);
         g_free(b);
         return NULL;
     }
@@ -58,6 +73,18 @@ void dict_cache_builder_add_definition(DictCacheBuilder *b, const char *data, si
 
 void dict_cache_builder_flush(DictCacheBuilder *b) {
     if (b && b->file) fflush(b->file);
+}
+
+/* Publish the finished file. Until this point nothing exists at cache_path, so an
+ * interrupted build or a full disk cannot leave a truncated cache behind, and a
+ * process that has the previous cache mapped keeps its own copy. */
+static void dict_cache_builder_publish(DictCacheBuilder *b) {
+    if (fflush(b->file) != 0 || ferror(b->file) || ferror(b->defs_file) ||
+        g_rename(b->tmp_path, b->cache_path) != 0) {
+        fprintf(stderr, "[CACHE] Failed to write %s: %s\n", b->cache_path, g_strerror(errno));
+        return;
+    }
+    g_clear_pointer(&b->tmp_path, g_free);
 }
 
 void dict_cache_builder_finalize(DictCacheBuilder *b, FlatTreeEntry *entries, uint64_t actual_count) {
@@ -108,6 +135,7 @@ void dict_cache_builder_finalize(DictCacheBuilder *b, FlatTreeEntry *entries, ui
     
     fseek(b->file, 0, SEEK_SET);
     fwrite(&b->header, sizeof(DictCacheHeader), 1, b->file);
+    dict_cache_builder_publish(b);
 }
 
 void dict_cache_builder_finalize_index_only(DictCacheBuilder *b, FlatTreeEntry *entries, uint64_t actual_count, uint32_t source_encoding, const char *stardict_sts) {
@@ -138,6 +166,7 @@ void dict_cache_builder_finalize_index_only(DictCacheBuilder *b, FlatTreeEntry *
     /* Rewrite header */
     fseek(b->file, 0, SEEK_SET);
     fwrite(&b->header, sizeof(DictCacheHeader), 1, b->file);
+    dict_cache_builder_publish(b);
 }
 
 void dict_cache_builder_free(DictCacheBuilder *b) {
@@ -145,6 +174,8 @@ void dict_cache_builder_free(DictCacheBuilder *b) {
         dict_chunk_writer_free(b->writer);
         if (b->file) fclose(b->file);
         if (b->defs_file) fclose(b->defs_file);
+        if (b->tmp_path) g_unlink(b->tmp_path);
+        g_free(b->tmp_path);
         g_free(b->cache_path);
         g_free(b);
     }
@@ -155,6 +186,8 @@ void dict_cache_builder_free(DictCacheBuilder *b) {
 #define HW_BATCH_SIZE 50000
 
 struct DictHwBuilder {
+    char         *tmp_path;  /* written here, renamed by finalize */
+    gboolean      failed;
     sqlite3      *db;
     sqlite3_stmt *insert_stmt;
     sqlite3_stmt *meta_stmt;
@@ -172,29 +205,51 @@ static gboolean hw_begin(DictHwBuilder *b) {
     return TRUE;
 }
 
+static void hw_close_db(DictHwBuilder *b) {
+    if (!b->db) return;
+    if (b->in_txn) sqlite3_exec(b->db, "ROLLBACK;", NULL, NULL, NULL);
+    b->in_txn = FALSE;
+    g_clear_pointer(&b->insert_stmt, sqlite3_finalize);
+    g_clear_pointer(&b->meta_stmt, sqlite3_finalize);
+    g_clear_pointer(&b->meta_blob_stmt, sqlite3_finalize);
+    sqlite3_close(b->db);
+    b->db = NULL;
+}
+
 DictHwBuilder* dict_hw_builder_new(const char *db_path) {
     char *dir = g_path_get_dirname(db_path);
     g_mkdir_with_parents(dir, 0755);
     g_free(dir);
     
+    DictHwBuilder *b = g_new0(DictHwBuilder, 1);
+    b->db_path  = g_strdup(db_path);
+    b->tmp_path = dict_cache_temp_path_for(db_path);
+    b->norm_str = g_string_sized_new(128);
+    g_unlink(b->tmp_path);
+
     sqlite3 *db = NULL;
-    if (sqlite3_open_v2(db_path, &db,
-                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
-                        NULL) != SQLITE_OK) {
-        if (db) sqlite3_close(db);
-        return NULL;
-    }
+    int rc = sqlite3_open_v2(b->tmp_path, &db,
+                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                             NULL);
+    b->db = db;
+    if (rc != SQLITE_OK) goto fail;
 
     sqlite3_exec(db,
         "PRAGMA journal_mode = OFF;"
         "PRAGMA synchronous  = OFF;"
         "PRAGMA cache_size   = -65536;" /* 64MB cache for building */
-        "PRAGMA temp_store   = MEMORY;"
         "PRAGMA locking_mode = EXCLUSIVE;",
         NULL, NULL, NULL);
 
     const char *schema =
-        "CREATE TABLE IF NOT EXISTS entries ("
+        "CREATE TEMP TABLE staged ("
+        "  id INTEGER PRIMARY KEY,"
+        "  headword TEXT NOT NULL,"
+        "  normalized TEXT NOT NULL,"
+        "  d_off INTEGER NOT NULL,"
+        "  d_len INTEGER NOT NULL"
+        ");"
+        "CREATE TABLE entries ("
         "  id INTEGER PRIMARY KEY,"
         "  headword TEXT NOT NULL,"
         "  normalized TEXT NOT NULL,"
@@ -205,56 +260,33 @@ DictHwBuilder* dict_hw_builder_new(const char *db_path) {
         "  key TEXT PRIMARY KEY,"
         "  value TEXT NOT NULL"
         ");";
-    if (sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK) {
-        sqlite3_close(db);
-        return NULL;
-    }
+    if (sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK) goto fail;
 
-    sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db,
-        "INSERT INTO entries(headword, normalized, d_off, d_len) "
-        "VALUES (?, ?, ?, ?);",
-        -1, &stmt, NULL) != SQLITE_OK) {
-        sqlite3_close(db);
-        return NULL;
+            "INSERT INTO staged(headword, normalized, d_off, d_len) "
+            "VALUES (?, ?, ?, ?);",
+            -1, &b->insert_stmt, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db,
+            "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?);",
+            -1, &b->meta_stmt, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db,
+            "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?);",
+            -1, &b->meta_blob_stmt, NULL) != SQLITE_OK) {
+        goto fail;
     }
-
-    sqlite3_stmt *mstmt = NULL;
-    if (sqlite3_prepare_v2(db,
-        "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?);",
-        -1, &mstmt, NULL) != SQLITE_OK) {
-        sqlite3_finalize(stmt);
-        sqlite3_close(db);
-        return NULL;
-    }
-
-    sqlite3_stmt *mbstmt = NULL;
-    if (sqlite3_prepare_v2(db,
-        "INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?);",
-        -1, &mbstmt, NULL) != SQLITE_OK) {
-        sqlite3_finalize(stmt);
-        sqlite3_finalize(mstmt);
-        sqlite3_close(db);
-        return NULL;
-    }
-
-    DictHwBuilder *b = g_new0(DictHwBuilder, 1);
-    b->db          = db;
-    b->insert_stmt = stmt;
-    b->meta_stmt   = mstmt;
-    b->meta_blob_stmt = mbstmt;
-    b->db_path     = g_strdup(db_path);
-    b->batch_count = 0;
-    b->in_txn      = FALSE;
-    b->norm_str    = g_string_sized_new(128);
 
     hw_begin(b);
     return b;
+
+fail:
+    fprintf(stderr, "[HW] cannot create %s: %s\n", b->tmp_path, db ? sqlite3_errmsg(db) : "out of memory");
+    dict_hw_builder_free(b);
+    return NULL;
 }
 
 void dict_hw_builder_add(DictHwBuilder *b,
                          const char *headword, size_t hw_len,
-                         uint32_t d_off, uint32_t d_len)
+                         uint64_t d_off, uint32_t d_len)
 {
     if (!b || !b->insert_stmt) return;
 
@@ -268,12 +300,14 @@ void dict_hw_builder_add(DictHwBuilder *b,
 
     if (sqlite3_step(b->insert_stmt) != SQLITE_DONE) {
         fprintf(stderr, "[HW] insert error: %s\n", sqlite3_errmsg(b->db));
+        b->failed = TRUE;
     }
 
     b->batch_count++;
     if (b->batch_count >= HW_BATCH_SIZE) {
         if (sqlite3_exec(b->db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
             fprintf(stderr, "[HW] commit error: %s\n", sqlite3_errmsg(b->db));
+            b->failed = TRUE;
         }
         b->in_txn = FALSE;
         b->batch_count = 0;
@@ -308,46 +342,65 @@ void dict_hw_builder_set_metadata_blob(DictHwBuilder *b,
 gboolean dict_hw_builder_finalize(DictHwBuilder *b) {
     if (!b) return FALSE;
 
-    if (b->in_txn) {
-        if (sqlite3_exec(b->db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
-            fprintf(stderr, "[HW] finalize commit error: %s\n", sqlite3_errmsg(b->db));
+    /* Lookups walk positions upwards from the first hit, so ids must follow the
+     * normalized order; entries sharing a key keep their source order. */
+    if (!b->failed) {
+        hw_begin(b);
+        if (sqlite3_exec(b->db,
+                "INSERT INTO entries(headword, normalized, d_off, d_len) "
+                "SELECT headword, normalized, d_off, d_len FROM staged ORDER BY normalized, id;"
+                "CREATE INDEX idx_norm ON entries(normalized);"
+                "COMMIT;",
+                NULL, NULL, NULL) != SQLITE_OK) {
+            fprintf(stderr, "[HW] finalize error: %s\n", sqlite3_errmsg(b->db));
+            b->failed = TRUE;
+        } else {
+            b->in_txn = FALSE;
         }
-        b->in_txn = FALSE;
     }
 
-    /* Create B-tree index for fast prefix search */
-    if (sqlite3_exec(b->db,
-        "CREATE INDEX IF NOT EXISTS idx_norm ON entries(normalized);",
-        NULL, NULL, NULL) != SQLITE_OK) {
-        fprintf(stderr, "[HW] index error: %s\n", sqlite3_errmsg(b->db));
-    }
-
-    /* Clean up */
-    if (b->insert_stmt) { sqlite3_finalize(b->insert_stmt); b->insert_stmt = NULL; }
-    if (b->meta_stmt)   { sqlite3_finalize(b->meta_stmt);   b->meta_stmt   = NULL; }
-    if (b->meta_blob_stmt) { sqlite3_finalize(b->meta_blob_stmt); b->meta_blob_stmt = NULL; }
-    if (b->norm_str)    { g_string_free(b->norm_str, TRUE); b->norm_str = NULL; }
-    sqlite3_close(b->db);
-    g_free(b->db_path);
-    g_free(b);
-    return TRUE;
+    hw_close_db(b);
+    gboolean ok = !b->failed && g_rename(b->tmp_path, b->db_path) == 0;
+    dict_hw_builder_free(b);
+    return ok;
 }
 
 void dict_hw_builder_free(DictHwBuilder *b) {
     if (!b) return;
-    if (b->in_txn && b->db) sqlite3_exec(b->db, "ROLLBACK;", NULL, NULL, NULL);
-    if (b->insert_stmt) { sqlite3_finalize(b->insert_stmt); b->insert_stmt = NULL; }
-    if (b->meta_stmt)   { sqlite3_finalize(b->meta_stmt);   b->meta_stmt   = NULL; }
-    if (b->meta_blob_stmt) { sqlite3_finalize(b->meta_blob_stmt); b->meta_blob_stmt = NULL; }
-    if (b->norm_str)    { g_string_free(b->norm_str, TRUE); b->norm_str = NULL; }
-    if (b->db) sqlite3_close(b->db);
-    if (b->db_path) {
-        unlink(b->db_path);
-        char *wal = g_strconcat(b->db_path, "-wal", NULL);
-        char *shm = g_strconcat(b->db_path, "-shm", NULL);
-        unlink(wal); g_free(wal);
-        unlink(shm); g_free(shm);
-    }
+    hw_close_db(b);
+    g_unlink(b->tmp_path); /* already gone after a successful finalize */
+    if (b->norm_str) g_string_free(b->norm_str, TRUE);
+    g_free(b->tmp_path);
     g_free(b->db_path);
     g_free(b);
+}
+
+gboolean dict_hw_index_build_from_cache(const char *source_path,
+                                        const FlatTreeEntry *entries, size_t count,
+                                        const char *dict_name) {
+    char *cache_path = dict_cache_path_for(source_path);
+    char *hw_path = dict_hw_index_path_for(source_path);
+    gboolean ok = FALSE;
+
+    GMappedFile *cache = g_mapped_file_new(cache_path, FALSE, NULL);
+    DictHwBuilder *hw = cache && count > 0 ? dict_hw_builder_new(hw_path) : NULL;
+    if (hw) {
+        const char *data = g_mapped_file_get_contents(cache);
+        for (size_t i = 0; i < count; i++) {
+            dict_hw_builder_add(hw, data + entries[i].h_off, entries[i].h_len,
+                                entries[i].d_off, entries[i].d_len);
+        }
+        dict_hw_builder_set_metadata(hw, "source_path", source_path);
+        if (dict_name && *dict_name) dict_hw_builder_set_metadata(hw, "dict_name", dict_name);
+        ok = dict_hw_builder_finalize(hw);
+    }
+    if (cache) g_mapped_file_unref(cache);
+
+    if (ok) {
+        dict_cache_sync_mtime(cache_path, &source_path, 1);
+        dict_cache_sync_mtime(hw_path, &source_path, 1);
+    }
+    g_free(cache_path);
+    g_free(hw_path);
+    return ok;
 }

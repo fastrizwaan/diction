@@ -178,7 +178,7 @@ static uint32_t read_u8or16(const unsigned char **pp, int is_v2) {
 static unsigned char *zlib_inflate(const unsigned char *src, size_t src_len,
                                     size_t hint, size_t *out_len) {
     size_t cap = hint ? hint : src_len * 4;
-    unsigned char *dst = g_malloc(cap);
+    unsigned char *dst = g_try_malloc(cap);
     if (!dst) return NULL;
 
     z_stream zs = {0};
@@ -213,7 +213,7 @@ static unsigned char *lzo_inflate(const unsigned char *src, size_t src_len,
     }
 
     for (int attempt = 0; attempt < 8; attempt++) {
-        unsigned char *dst = g_malloc(cap);
+        unsigned char *dst = g_try_malloc(cap);
         if (!dst) {
             return NULL;
         }
@@ -245,7 +245,7 @@ static unsigned char *mdx_block_decompress(const unsigned char *block,
     size_t payload_len = comp_size - 8;
 
     if (type == 0x00000000) {
-        unsigned char *c = g_malloc(payload_len);
+        unsigned char *c = g_try_malloc(payload_len);
         if (!c) return NULL;
         memcpy(c, payload, payload_len);
         *out_len = payload_len;
@@ -302,6 +302,35 @@ static size_t utf16le_to_utf8(const unsigned char *src, size_t src_bytes,
     }
     dst[di] = '\0';
     return di;
+}
+
+/* Convert to UTF-8, replacing bytes that are invalid in the given encoding
+ * instead of losing the whole text. */
+static char *mdx_convert_to_utf8(const char *data, size_t len, const char *encoding, size_t *out_len) {
+    GString *out = g_string_sized_new(len + len / 2);
+    while (len > 0) {
+        gsize used = 0, written = 0;
+        GError *err = NULL;
+        char *utf8 = g_convert(data, (gssize)len, "UTF-8", encoding, &used, &written, &err);
+        if (!utf8 && err && err->domain == G_CONVERT_ERROR && err->code == G_CONVERT_ERROR_ILLEGAL_SEQUENCE &&
+            used > 0 && used < len) {
+            utf8 = g_convert(data, (gssize)used, "UTF-8", encoding, NULL, &written, NULL);
+        }
+        gboolean no_converter = err && err->code == G_CONVERT_ERROR_NO_CONVERSION;
+        g_clear_error(&err);
+        if (utf8) g_string_append_len(out, utf8, (gssize)written);
+        g_free(utf8);
+        if (no_converter) { /* unknown encoding name: better raw than nothing */
+            g_string_append_len(out, data, (gssize)len);
+            break;
+        }
+        if (used >= len) break;
+        g_string_append(out, "\xEF\xBF\xBD");
+        data += used + 1;
+        len -= used + 1;
+    }
+    if (out_len) *out_len = out->len;
+    return g_string_free(out, FALSE);
 }
 
 static void mdx_normalize_resource_path(char *p) {
@@ -511,7 +540,7 @@ static gboolean mdd_find_resource(MddFileState *fs, const char *query, uint64_t 
     if (!f) return FALSE;
     
     fseek(f, fs->kbis[found_kb].file_offset, SEEK_SET);
-    unsigned char *comp = g_malloc(fs->kbis[found_kb].comp_size);
+    unsigned char *comp = g_try_malloc(fs->kbis[found_kb].comp_size);
     if (!comp || fread(comp, 1, fs->kbis[found_kb].comp_size, f) != fs->kbis[found_kb].comp_size) {
         g_free(comp); fclose(f); return FALSE;
     }
@@ -561,7 +590,7 @@ static gboolean mdd_find_resource(MddFileState *fs, const char *query, uint64_t 
     if (found && !got_end) {
         if (found_kb + 1 < (int)fs->nkb) {
             fseek(f, fs->kbis[found_kb + 1].file_offset, SEEK_SET);
-            unsigned char *next_comp = g_malloc(fs->kbis[found_kb + 1].comp_size);
+            unsigned char *next_comp = g_try_malloc(fs->kbis[found_kb + 1].comp_size);
             if (next_comp && fread(next_comp, 1, fs->kbis[found_kb + 1].comp_size, f) == fs->kbis[found_kb + 1].comp_size) {
                 size_t ndlen = 0;
                 unsigned char *next_data = mdx_block_decompress(next_comp, fs->kbis[found_kb + 1].comp_size, fs->kbis[found_kb + 1].decomp_size, &ndlen);
@@ -616,7 +645,7 @@ static char* mdd_get(ResourceReader *reader, const char *name) {
                 if (end_off <= b_dstart || start_off >= b_dend) continue;
                 
                 fseek(in, fs->rbis[i].file_offset, SEEK_SET);
-                unsigned char *comp = g_malloc(fs->rbis[i].comp);
+                unsigned char *comp = g_try_malloc(fs->rbis[i].comp);
                 if (!comp || fread(comp, 1, fs->rbis[i].comp, in) != fs->rbis[i].comp) {
                     g_free(comp);
                     continue;
@@ -743,6 +772,9 @@ static ResourceReader* mdx_open_mdd_reader(GPtrArray *mdd_paths, const char *ext
             fseek(f, hts, SEEK_CUR);
         }
 
+        struct stat mdd_st;
+        uint64_t mdd_size = fstat(fileno(f), &mdd_st) == 0 ? (uint64_t)mdd_st.st_size : 0;
+
         fseek(f, 4, SEEK_CUR);
         int kbh_size = mdd_is_v2 ? (mdd_num_size * 5) : (mdd_num_size * 4);
         unsigned char *kbh = g_malloc(kbh_size);
@@ -756,6 +788,12 @@ static ResourceReader* mdx_open_mdd_reader(GPtrArray *mdd_paths, const char *ext
         uint64_t kb_data_size = read_num(&kp, mdd_num_size);
         g_free(kbh);
         
+        if (kbi_comp > mdd_size || kb_data_size > mdd_size || num_key_blocks > mdd_size) {
+            fprintf(stderr, "[MDX] Ignoring damaged MDD: %s\n", mdd_path);
+            fclose(f);
+            continue;
+        }
+
         if (mdd_is_v2) fseek(f, 4, SEEK_CUR);
         unsigned char *kbi_raw = g_malloc(kbi_comp);
         if (!kbi_raw || fread(kbi_raw, 1, kbi_comp, f) != kbi_comp) { g_free(kbi_raw); fclose(f); continue; }
@@ -777,7 +815,9 @@ static ResourceReader* mdx_open_mdd_reader(GPtrArray *mdd_paths, const char *ext
                     if (ip + mdd_num_size > ie) break;
                     ip += mdd_num_size;
                     
+                    if (ie - ip < 2) break;
                     uint32_t head_size = read_u8or16(&ip, 1);
+                    if ((uint64_t)(ie - ip) < ((uint64_t)head_size + 1) * 2) break;
                     char *head_word = NULL;
                     if (head_size > 0) {
                         char word[1024];
@@ -792,7 +832,9 @@ static ResourceReader* mdx_open_mdd_reader(GPtrArray *mdd_paths, const char *ext
                     }
                     ip += (mdd_encoding_is_utf16 ? (head_size + 1) * 2 : (head_size + 1));
                     
+                    if (ie - ip < 2) { g_free(head_word); break; }
                     uint32_t tail_size = read_u8or16(&ip, 1);
+                    if ((uint64_t)(ie - ip) < ((uint64_t)tail_size + 1) * 2) { g_free(head_word); break; }
                     char *tail_word = NULL;
                     if (tail_size > 0) {
                         char word[1024];
@@ -826,7 +868,9 @@ static ResourceReader* mdx_open_mdd_reader(GPtrArray *mdd_paths, const char *ext
             while (ip < ie && kbc < num_key_blocks) {
                 ip += mdd_num_size;
                 
+                if (ie - ip < 1) break;
                 uint32_t head_size = read_u8or16(&ip, 0);
+                if ((uint64_t)(ie - ip) < (uint64_t)head_size * 2) break;
                 char *head_word = NULL;
                 if (head_size > 0) {
                     char word[1024];
@@ -839,9 +883,11 @@ static ResourceReader* mdx_open_mdd_reader(GPtrArray *mdd_paths, const char *ext
                     mdx_normalize_resource_path(word);
                     head_word = g_strdup(word);
                 }
-                ip += head_size; // v1 doesn't have trailing NUL
+                ip += (size_t)head_size * (mdd_encoding_is_utf16 ? 2 : 1); // v1 doesn't have trailing NUL
                 
+                if (ie - ip < 1) { g_free(head_word); break; }
                 uint32_t tail_size = read_u8or16(&ip, 0);
+                if ((uint64_t)(ie - ip) < (uint64_t)tail_size * 2) { g_free(head_word); break; }
                 char *tail_word = NULL;
                 if (tail_size > 0) {
                     char word[1024];
@@ -854,7 +900,7 @@ static ResourceReader* mdx_open_mdd_reader(GPtrArray *mdd_paths, const char *ext
                     mdx_normalize_resource_path(word);
                     tail_word = g_strdup(word);
                 }
-                ip += tail_size; // v1 doesn't have trailing NUL
+                ip += (size_t)tail_size * (mdd_encoding_is_utf16 ? 2 : 1); // v1 doesn't have trailing NUL
                 
                 if (ip + mdd_num_size * 2 > ie) {
                     g_free(head_word); g_free(tail_word); break;
@@ -878,7 +924,9 @@ static ResourceReader* mdx_open_mdd_reader(GPtrArray *mdd_paths, const char *ext
         read_num(&rp, mdd_num_size);
         read_num(&rp, mdd_num_size);
         
-        MDD_RBI *rbis = g_malloc0_n(nrb, sizeof(MDD_RBI));
+        if (nrb > mdd_size / (mdd_num_size * 2)) nrb = 0;
+
+        MDD_RBI *rbis = g_malloc0_n(nrb + 1, sizeof(MDD_RBI));
         if (rbis) {
             uint64_t current_file_offset = ftell(f) + nrb * mdd_num_size * 2;
             uint64_t current_decomp_offset = 0;
@@ -1188,6 +1236,12 @@ static MdxContext* mdx_init_context(FILE *fh, int is_v2, int num_size, uint64_t 
     read_num(&rp, num_size);
     read_num(&rp, num_size);
 
+    struct stat st;
+    if (fstat(fileno(fh), &st) != 0 || nrb > (uint64_t)st.st_size / (num_size * 2)) {
+        fseek(fh, orig_pos, SEEK_SET);
+        return NULL;
+    }
+
     MdxContext *ctx = g_new0(MdxContext, 1);
     ctx->fd = dup(fileno(fh));
     if (ctx->fd < 0) {
@@ -1308,7 +1362,8 @@ const char* mdx_get_definition_on_the_fly(DictMmap *dict, const FlatTreeEntry *e
     }
     if (block_idx == -1) return NULL;
     
-    unsigned char *comp = g_malloc(ctx->rbs[block_idx].comp_size);
+    unsigned char *comp = g_try_malloc(ctx->rbs[block_idx].comp_size);
+    if (!comp) return NULL;
     ssize_t bytes_read = pread(ctx->fd, comp, ctx->rbs[block_idx].comp_size, ctx->rbs[block_idx].file_offset);
     if (bytes_read != (ssize_t)ctx->rbs[block_idx].comp_size) {
         g_free(comp);
@@ -1344,7 +1399,7 @@ const char* mdx_get_definition_on_the_fly(DictMmap *dict, const FlatTreeEntry *e
         size_t rlen = rec_len;
         if (rlen > 0 && rec_ptr[rlen-1] == 0) rlen--;
         if (ctx->encoding) {
-            utf8_def = g_convert((const char*)rec_ptr, rlen, "UTF-8", ctx->encoding, NULL, &def_len, NULL);
+            utf8_def = mdx_convert_to_utf8((const char*)rec_ptr, rlen, ctx->encoding, &def_len);
         } else {
             utf8_def = g_strndup((const char*)rec_ptr, rlen);
             def_len = rlen;
@@ -1406,6 +1461,7 @@ DictMmap *parse_mdx_file(const char *path, volatile gint *cancel_flag, gint expe
                     const char *m_name = flat_index_get_metadata(idx, "dict_name");
                     const char *m_src = flat_index_get_metadata(idx, "source_lang");
                     const char *m_tgt = flat_index_get_metadata(idx, "target_lang");
+                    dict->mdx_stylesheet = g_strdup(flat_index_get_metadata(idx, "mdx_stylesheet"));
                     if (m_name) dict->name = g_strdup(m_name);
                     if (m_src) dict->source_lang = g_strdup(m_src);
                     if (m_tgt) dict->target_lang = g_strdup(m_tgt);
@@ -1440,19 +1496,24 @@ DictMmap *parse_mdx_file(const char *path, volatile gint *cancel_flag, gint expe
 
     /* ── read header ── */
     FILE *fh = fopen(path, "rb");
+    unsigned char *kbh = NULL, *kbi_raw = NULL;
+    DictCacheBuilder *builder = NULL;
+    FlatTreeEntry *tree_entries = NULL;
+    MdxContext *mdx_ctx = NULL;
+    unsigned char *header_raw = NULL;
+    char *dict_encoding = NULL;
     if (!fh) {
-        return NULL; // Prevent fseek crashes during EMFILE (ulimit -n) handling
+        goto fail;
     }
 
     int is_v2 = 0, num_size = 4, encoding_is_utf16 = 0, encrypted = 0;
-    char *dict_encoding = NULL;
     uint32_t header_text_size = 0;
 
     unsigned char buf4[4];
     if (fread(buf4, 1, 4, fh) == 4) {
         header_text_size = ru32be(buf4);
         if (header_text_size <= 10*1024*1024) {
-            unsigned char *header_raw = g_malloc(header_text_size);
+            header_raw = g_malloc(header_text_size);
             if (header_raw && fread(header_raw, 1, header_text_size, fh) == header_text_size) {
                 char *utf8_hdr = NULL;
                 /* Try UTF-16LE first as it's common for v2.0+ */
@@ -1507,7 +1568,11 @@ DictMmap *parse_mdx_file(const char *path, volatile gint *cancel_flag, gint expe
                         } else if (g_ascii_strcasecmp(enc_raw, "UTF-8") == 0 || g_ascii_strcasecmp(enc_raw, "UTF8") == 0) {
                             encoding_is_utf16 = 0;
                         } else {
-                            dict_encoding = g_strdup(enc_raw);
+                            /* GB18030 is a superset of the other two, and files
+                             * labelled with them often use characters beyond them. */
+                            gboolean is_gb = g_ascii_strcasecmp(enc_raw, "GBK") == 0 ||
+                                             g_ascii_strcasecmp(enc_raw, "GB2312") == 0;
+                            dict_encoding = g_strdup(is_gb ? "GB18030" : enc_raw);
                             encoding_is_utf16 = 0;
                         }
                     }
@@ -1535,163 +1600,38 @@ DictMmap *parse_mdx_file(const char *path, volatile gint *cancel_flag, gint expe
 
                     g_free(utf8_hdr);
                 } else {
-                    g_free(header_raw);
-                    if (fh) fclose(fh);
-                    return NULL;
+                    goto fail;
                 }
-                g_free(header_raw);
+                g_clear_pointer(&header_raw, g_free);
             } else {
-                g_free(header_raw);
-                if (fh) fclose(fh);
-                return NULL;
+                goto fail;
             }
         } else {
-            if (fh) fclose(fh);
-            return NULL;
+            goto fail;
         }
     } else {
-        if (fh) fclose(fh);
-        return NULL;
+        goto fail;
     }
 
     if (!title || (!is_v2 && num_size != 4 && num_size != 8)) {
         // Not a valid MDict MDX file (e.g. React Markdown .mdx)
-        g_free(title);
-        g_free(stylesheet);
-        g_free(s_lang);
-        g_free(t_lang);
-        if (fh) fclose(fh);
-        return NULL;
+        goto fail;
     }
-
-    /* ───────────────────────────── */
-    /* FAST PATH: use cache directly */
-    /* ───────────────────────────── */
-    if (cache_valid) {
-        cache_fd = open(cache_path, O_RDONLY);
-        if (cache_fd < 0) {
-            cache_valid = FALSE;
-            goto rebuild_cache;
-        }
-        struct stat st;
-        if (fstat(cache_fd, &st) != 0 || st.st_size < 16) {
-            close(cache_fd);
-            cache_valid = FALSE;
-            goto rebuild_cache;
-        }
-
-        dict_size = st.st_size;
-        dict_data = mmap(NULL, dict_size, PROT_READ, MAP_PRIVATE, cache_fd, 0);
-        if (dict_data == MAP_FAILED) {
-            close(cache_fd);
-            cache_valid = FALSE;
-            goto rebuild_cache;
-        }
-        close(cache_fd);
-
-        DictMmap *dict = g_new0(DictMmap, 1);
-        dict->fd = -1;
-        dict->data = dict_data;
-        dict->size = dict_size;
-        dict->source_dir = g_strdup(source_dir);
-        dict->mdx_stylesheet = stylesheet ? g_strdup(stylesheet) : NULL;
-
-        char *hw_path = dict_hw_index_path_for(path);
-        dict->index = flat_index_open(hw_path);
-        g_free(hw_path);
-
-        if (dict->index && dict->index->count > 0) {
-            if (!flat_index_validate(dict->index)) {
-                fprintf(stderr, "[MDX] Cache index validation failed for %s — rebuilding index.\n", path);
-                flat_index_close(dict->index);
-                dict->index = NULL;
-            } else {
-                /* Retrieve metadata from index */
-                const char *m_name = flat_index_get_metadata(dict->index, "dict_name");
-                const char *m_src = flat_index_get_metadata(dict->index, "source_lang");
-                const char *m_tgt = flat_index_get_metadata(dict->index, "target_lang");
-                if (m_name) {
-                    g_free(title);
-                    title = g_strdup(m_name);
-                }
-                if (m_src) {
-                    g_free(s_lang);
-                    s_lang = g_strdup(m_src);
-                }
-                if (m_tgt) {
-                    g_free(t_lang);
-                    t_lang = g_strdup(m_tgt);
-                }
-            }
-        }
-
-        dict->name = title;
-        dict->source_lang = s_lang;
-        dict->target_lang = t_lang;
-
-        if (dict->index) {
-            if (dict_cache_is_compressed(dict->data, dict->size)) {
-                const DictCacheHeader *hdr = (const DictCacheHeader*)dict->data;
-                if (hdr->chunk_count > 0) {
-                    dict->is_compressed = TRUE;
-                    dict->chunk_reader = dict_chunk_reader_new(dict->data, dict->size, hdr);
-                }
-            }
-            
-            if (!dict->is_compressed) {
-                dict->mdx_ctx = mdx_init_context(fh, is_v2, num_size, header_text_size, encoding_is_utf16, dict_encoding);
-            }
-
-            g_free(stylesheet);
-            g_free(source_dir);
-            g_free(cache_path);
-            if (fh) fclose(fh);
-            return dict;
-        }
-
-        /* If index is missing or invalid, we must rebuild everything */
-        dict->name = NULL;
-        dict->source_lang = NULL;
-        dict->target_lang = NULL;
-        dict_mmap_close(dict);
-    }
-
-    /* ───────────────────────────── */
-    /* BUILD CACHE (ZERO-COPY)       */
-    /* ───────────────────────────── */
-rebuild_cache:
 
     struct stat src_st;
     guint64 cache_bytes_hint = (stat(path, &src_st) == 0 && src_st.st_size > 0)
         ? (guint64) src_st.st_size
         : 0;
     if (!dict_cache_prepare_target_path(cache_path, cache_bytes_hint)) {
-        if (fh) fclose(fh);
-        g_free(cache_path);
-        g_free(stylesheet);
-        g_free(title);
-        g_free(s_lang);
-        g_free(t_lang);
-        g_free(source_dir);
-        g_free(dict_encoding);
-        return NULL;
+        goto fail;
     }
 
     fseek(fh, 4 + header_text_size + 4, SEEK_SET); // skip HeaderLen + Header + Checksum
 
     int kbh_size = is_v2 ? (num_size * 5) : (num_size * 4);
-    unsigned char *kbh = g_malloc(kbh_size);
+    kbh = g_malloc(kbh_size);
     if (fread(kbh, 1, kbh_size, fh) != (size_t)kbh_size) {
-        g_free(kbh);
-        if (fh) fclose(fh);
-        g_free(cache_path);
-        g_free(stylesheet);
-        g_free(title);
-        g_free(s_lang);
-        g_free(t_lang);
-        g_free(source_dir);
-        g_free(dict_encoding);
-        return NULL;
+        goto fail;
     }
 
     const unsigned char *kp = kbh;
@@ -1701,53 +1641,25 @@ rebuild_cache:
     uint64_t kbi_decomp = is_v2 ? read_num(&kp, num_size) : 0;
     uint64_t kbi_comp = read_num(&kp, num_size);
     uint64_t kb_data_size = read_num(&kp, num_size);
-    g_free(kbh);
-    
-    // Sanity check num_entries to prevent 50+ GB allocations
-    if (num_entries > 100000000) {
-        if (fh) fclose(fh);
-        g_free(cache_path);
-        g_free(stylesheet);
-        g_free(title);
-        g_free(s_lang);
-        g_free(t_lang);
-        g_free(source_dir);
-        g_free(dict_encoding);
-        return NULL;
+    g_clear_pointer(&kbh, g_free);
+
+    /* Reject sizes that cannot be right before allocating for them. */
+    if (num_entries > 100000000 || kbi_comp > cache_bytes_hint || kb_data_size > cache_bytes_hint) {
+        goto fail;
     }
 
-#include "dict-cache-builder.h"
-
-    DictCacheBuilder *builder = dict_cache_builder_new(cache_path, num_entries);
+    builder = dict_cache_builder_new(cache_path, num_entries);
     if (!builder) {
-        if (fh) fclose(fh);
-        g_free(cache_path);
-        g_free(stylesheet);
-        g_free(title);
-        g_free(s_lang);
-        g_free(t_lang);
-        g_free(source_dir);
-        g_free(dict_encoding);
-        return NULL;
+        goto fail;
     }
 
     if (is_v2) fseek(fh, 4, SEEK_CUR);
-    unsigned char *kbi_raw = g_malloc(kbi_comp);
+    kbi_raw = g_malloc(kbi_comp);
     if (fread(kbi_raw, 1, kbi_comp, fh) != kbi_comp) {
-        g_free(kbi_raw);
-        dict_cache_builder_free(builder);
-        if (fh) fclose(fh);
-        g_free(cache_path);
-        g_free(stylesheet);
-        g_free(title);
-        g_free(s_lang);
-        g_free(t_lang);
-        g_free(source_dir);
-        g_free(dict_encoding);
-        return NULL;
+        goto fail;
     }
 
-    FlatTreeEntry *tree_entries = g_malloc0_n(num_entries, sizeof(FlatTreeEntry));
+    tree_entries = g_malloc0_n(num_entries, sizeof(FlatTreeEntry));
     size_t valid_count = 0;
 
     size_t kbi_dlen = 0;
@@ -1755,9 +1667,9 @@ rebuild_cache:
     if (is_v2) {
         if (encrypted & 2) mdx_decrypt_key_block_info(kbi_raw, kbi_comp);
         kbi_data = mdx_block_decompress(kbi_raw, kbi_comp, kbi_decomp, &kbi_dlen);
-        g_free(kbi_raw);
+        g_clear_pointer(&kbi_raw, g_free);
     } else {
-        kbi_data = kbi_raw;
+        kbi_data = g_steal_pointer(&kbi_raw);
         kbi_dlen = kbi_comp;
     }
 
@@ -1792,6 +1704,7 @@ rebuild_cache:
             uint64_t decomp_size = read_num(&ip, num_size);
 
             long next_kb = ftell(fh) + (long)comp_size;
+            if (comp_size > cache_bytes_hint) break;
             unsigned char *kb_comp = g_malloc(comp_size);
             if (fread(kb_comp, 1, comp_size, fh) == comp_size) {
                 size_t kb_dlen = 0;
@@ -1814,18 +1727,9 @@ rebuild_cache:
                             size_t wl = kp_ent - ws; if (wl > 1023) wl = 1023;
                             
                             if (dict_encoding && wl > 0) {
-                                GError *err = NULL;
-                                char *utf8 = g_convert((const char*)ws, wl, "UTF-8", dict_encoding, NULL, NULL, &err);
-                                if (utf8) {
-                                    size_t ulen = strlen(utf8);
-                                    if (ulen > 1023) ulen = 1023;
-                                    memcpy(word, utf8, ulen);
-                                    word[ulen] = '\0';
-                                    g_free(utf8);
-                                } else {
-                                    if (err) g_error_free(err);
-                                    memcpy(word, ws, wl); word[wl] = '\0';
-                                }
+                                char *utf8 = mdx_convert_to_utf8((const char*)ws, wl, dict_encoding, NULL);
+                                g_strlcpy(word, utf8, sizeof(word));
+                                g_free(utf8);
                             } else {
                                 memcpy(word, ws, wl); word[wl] = '\0';
                             }
@@ -1858,9 +1762,9 @@ rebuild_cache:
                         uint64_t hw_off = 0;
                         dict_cache_builder_add_headword(builder, word, wlen, &hw_off);
 
-                        tree_entries[valid_count].h_off = (uint32_t)hw_off;
+                        tree_entries[valid_count].h_off = hw_off;
                         tree_entries[valid_count].h_len = (uint32_t)wlen;
-                        tree_entries[valid_count].d_off = (uint32_t)id;
+                        tree_entries[valid_count].d_off = id;
                         valid_count++;
                     }
                     g_free(kb_data);
@@ -1873,13 +1777,12 @@ rebuild_cache:
     } 
     
     if (cancel_flag && g_atomic_int_get(cancel_flag) != expected) {
-        dict_cache_builder_free(builder);
-        unlink(cache_path);
-        g_free(cache_path);
-        g_free(stylesheet); g_free(title); g_free(s_lang); g_free(t_lang);
-        g_free(source_dir); g_free(dict_encoding); g_free(tree_entries);
-        if (fh) fclose(fh);
-        return NULL;
+        goto fail;
+    }
+
+    if (valid_count == 0) {
+        fprintf(stderr, "[MDX] No entries could be read from %s\n", path);
+        goto fail;
     }
 
     settings_scan_progress_notify(path, 40);
@@ -1894,6 +1797,8 @@ rebuild_cache:
     uint64_t nrb = read_num(&rp, num_size);
     read_num(&rp, num_size);
     read_num(&rp, num_size);
+
+    if (nrb > cache_bytes_hint / (num_size * 2)) nrb = 0;
 
     typedef struct { uint64_t comp, decomp; } RB;
     RB *rbs = g_malloc0_n(nrb, sizeof(RB));
@@ -1910,13 +1815,14 @@ rebuild_cache:
     uint64_t total_decomp = 0;
     for (uint64_t j = 0; j < nrb; j++) total_decomp += rbs[j].decomp;
 
-    for (size_t k = 0; k < valid_count; k++) {
-        uint64_t next_id = (k + 1 < valid_count) ? tree_entries[k+1].d_off : total_decomp;
-        if (next_id >= tree_entries[k].d_off) {
-            tree_entries[k].d_len = next_id - tree_entries[k].d_off;
-        } else {
-            tree_entries[k].d_len = 0;
+    /* A record ends where the next one starts; several headwords may share one. */
+    uint64_t record_end = total_decomp;
+    for (size_t k = valid_count; k-- > 0; ) {
+        if (k + 1 < valid_count && tree_entries[k + 1].d_off != tree_entries[k].d_off) {
+            record_end = tree_entries[k + 1].d_off;
         }
+        uint64_t start = tree_entries[k].d_off;
+        tree_entries[k].d_len = record_end > start ? (uint32_t)MIN(record_end - start, UINT32_MAX) : 0;
     }
     
     g_free(rbs);
@@ -1929,11 +1835,7 @@ rebuild_cache:
     settings_scan_progress_notify(path, 95);
     dict_cache_builder_finalize_index_only(builder, tree_entries, (uint64_t)valid_count, 0, NULL);
     
-    if (valid_count == 0) {
-        fprintf(stderr, "[MDX] Parsed zero entries for %s\n", path);
-    }
-
-    MdxContext *mdx_ctx = mdx_init_context(fh, is_v2, num_size, header_text_size, encoding_is_utf16, dict_encoding);
+    mdx_ctx = mdx_init_context(fh, is_v2, num_size, header_text_size, encoding_is_utf16, dict_encoding);
 
     /* Build SQLite headword index */
     {
@@ -1957,6 +1859,7 @@ rebuild_cache:
                         }
                         dict_hw_builder_set_metadata(hw, "source_path", path);
                         if (title) dict_hw_builder_set_metadata(hw, "dict_name", title);
+                        if (stylesheet) dict_hw_builder_set_metadata(hw, "mdx_stylesheet", stylesheet);
                         if (s_lang) dict_hw_builder_set_metadata(hw, "source_lang", s_lang);
                         if (t_lang) dict_hw_builder_set_metadata(hw, "target_lang", t_lang);
 
@@ -1990,25 +1893,16 @@ rebuild_cache:
         }
     }
 
-    dict_cache_builder_free(builder);
+    g_clear_pointer(&builder, dict_cache_builder_free);
     const char *sources[] = { path };
     dict_cache_sync_mtime(hw_path, sources, 1);
     dict_cache_sync_mtime(cache_path, sources, 1);
-    fclose(fh);
-    g_free(dict_encoding);
+    g_clear_pointer(&fh, fclose);
+    g_clear_pointer(&dict_encoding, g_free);
 
     cache_fd = open(cache_path, O_RDONLY);
     if (cache_fd < 0) {
-        if (mdx_ctx) mdx_free_context(mdx_ctx);
-        g_free(tree_entries);
-        g_free(cache_path);
-        g_free(source_dir);
-        g_free(stylesheet);
-        g_free(title);
-        g_free(s_lang);
-        g_free(t_lang);
-        g_free(hw_path);
-        return NULL;
+        goto fail;
     }
     struct stat st_final;
     fstat(cache_fd, &st_final);
@@ -2016,16 +1910,7 @@ rebuild_cache:
     dict_data = mmap(NULL, dict_size, PROT_READ, MAP_PRIVATE, cache_fd, 0);
     if (dict_data == MAP_FAILED) {
         close(cache_fd);
-        if (mdx_ctx) mdx_free_context(mdx_ctx);
-        g_free(tree_entries);
-        g_free(cache_path);
-        g_free(source_dir);
-        g_free(stylesheet);
-        g_free(title);
-        g_free(s_lang);
-        g_free(t_lang);
-        g_free(hw_path);
-        return NULL;
+        goto fail;
     }
 
     DictMmap *dict_final = g_new0(DictMmap, 1);
@@ -2049,11 +1934,98 @@ rebuild_cache:
     g_free(cache_path);
     g_free(hw_path);
 
+    if (!dict_final->index) {
+        dict_mmap_close(dict_final);
+        return NULL;
+    }
+
     dict_final->resource_dir = mdx_prepare_resource_dir(path, is_v2, num_size, encoding_is_utf16, encrypted, cancel_flag, expected, &dict_final->resource_reader);
     mdx_detect_icon(dict_final, path);
     
     settings_scan_progress_notify(path, 100);
 
     return dict_final;
+
+fail:
+    if (mdx_ctx) mdx_free_context(mdx_ctx);
+    dict_cache_builder_free(builder);
+    if (fh) fclose(fh);
+    g_free(header_raw);
+    g_free(kbh);
+    g_free(kbi_raw);
+    g_free(tree_entries);
+    g_free(dict_encoding);
+    g_free(stylesheet);
+    g_free(title);
+    g_free(s_lang);
+    g_free(t_lang);
+    g_free(source_dir);
+    g_free(cache_path);
+    g_free(hw_path);
+    return NULL;
 }
 
+#define MDX_LINK_PREFIX "@@@LINK="
+#define MDX_MAX_LINKS 16
+
+/* Target of a redirect record (caller must g_free), or NULL for a normal one. */
+static char *mdx_link_target(DictMmap *dict, size_t pos) {
+    const FlatTreeEntry *entry = flat_index_get(dict->index, pos);
+    if (!entry) return NULL;
+
+    size_t len = 0;
+    char *to_free = NULL, *target = NULL;
+    FlatTreeEntry copy = *entry; /* flat_index_get() reuses its result */
+    const char *def = dict_get_definition(dict, &copy, &len, &to_free);
+    size_t prefix_len = strlen(MDX_LINK_PREFIX);
+    if (def && len > prefix_len && strncmp(def, MDX_LINK_PREFIX, prefix_len) == 0) {
+        target = g_strndup(def + prefix_len, len - prefix_len);
+        target[strcspn(target, "\r\n")] = '\0';
+        g_strstrip(target);
+    }
+    g_free(to_free);
+    return target;
+}
+
+size_t mdx_resolve_link(DictMmap *dict, size_t pos, char **missing_target) {
+    size_t visited[MDX_MAX_LINKS];
+    if (missing_target) *missing_target = NULL;
+
+    for (int hops = 0; hops < MDX_MAX_LINKS; hops++) {
+        char *target = mdx_link_target(dict, pos);
+        if (!target) return pos;
+        visited[hops] = pos;
+
+        /* Lookup ignores case and accents, so "polish" also finds "Polish". Prefer
+         * the exact spelling, and never go back to a record already followed. */
+        size_t next = (size_t)-1, count = flat_index_count(dict->index);
+        size_t key_len = 0;
+        char *key = build_norm_key(target, strlen(target), &key_len);
+        for (size_t i = flat_index_search_fast(dict->index, target); i < count; i++) {
+            size_t raw_len = 0, raw_key_len = 0;
+            char *raw = flat_index_get_headword(dict->index, i, &raw_len);
+            char *raw_key = raw ? build_norm_key(raw, raw_len, &raw_key_len) : NULL;
+            gboolean same_key = raw_key && raw_key_len == key_len && memcmp(raw_key, key, key_len) == 0;
+            gboolean exact = raw && strcmp(raw, target) == 0;
+            g_free(raw_key);
+            g_free(raw);
+            if (!same_key) break;
+
+            gboolean seen = FALSE;
+            for (int v = 0; v <= hops; v++) seen = seen || visited[v] == i;
+            if (seen) continue;
+            if (exact) { next = i; break; }
+            if (next == (size_t)-1) next = i;
+        }
+        g_free(key);
+
+        if (next == (size_t)-1) {
+            if (missing_target) *missing_target = target;
+            else g_free(target);
+            return (size_t)-1;
+        }
+        g_free(target);
+        pos = next;
+    }
+    return pos;
+}

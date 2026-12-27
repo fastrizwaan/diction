@@ -29,7 +29,7 @@ DictHwBuilder* dict_hw_builder_new(const char *db_path);
  * d_off/d_len are definition offsets in the source/cache file. */
 void dict_hw_builder_add(DictHwBuilder *b,
                          const char *headword, size_t hw_len,
-                         uint32_t d_off, uint32_t d_len);
+                         uint64_t d_off, uint32_t d_len);
 
 /* Set a metadata key=value pair (stored in the metadata table).
  * Can be called before or during insertion. */
@@ -41,6 +41,12 @@ void dict_hw_builder_set_metadata_blob(DictHwBuilder *b,
 
 /* Finalize: commit, create index, optimize. Returns TRUE on success. */
 gboolean dict_hw_builder_finalize(DictHwBuilder *b);
+
+/* Build the headword index for a finished definition cache of source_path, whose
+ * entries hold headword offsets into that cache. dict_name may be NULL. */
+gboolean dict_hw_index_build_from_cache(const char *source_path,
+                                        const FlatTreeEntry *entries, size_t count,
+                                        const char *dict_name);
 
 /* Abort and free. */
 void dict_hw_builder_free(DictHwBuilder *b);

@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <utime.h>
 #include <glib.h>
+#include <glib/gstdio.h>
 #include <errno.h>
 #include <iconv.h>
 #include "settings.h"
@@ -193,7 +194,7 @@ static char *format_bgl_definition(const unsigned char *def_data, size_t def_len
         } else if (c >= 0x40 && (def_len - i) >= 2 && def_data[i+1] == 0x18) {
             unsigned int len = c - 0x3F;
             if (len <= def_len - i - 2) i += len + 1;
-        } else if (c == 0x18) {
+        } else if (c == 0x18 && def_len - i >= 2) {
             unsigned int len = def_data[i+1];
             if (len <= def_len - i - 2) i += len + 1;
         } else if (c == 0x28 && def_body_ended && (def_len - i) >= 3) {
@@ -214,12 +215,12 @@ static char *format_bgl_definition(const unsigned char *def_data, size_t def_len
         } else if (c == 0x1F) {
             // resource suffix
         } else if (c < 0x20) {
-            if (i <= def_len - 3 && c == 0x14 && def_data[i+1] == 0x02) {
+            if (def_len - i >= 3 && c == 0x14 && def_data[i+1] == 0x02) {
                 // POS
                 i += 2;
             } else if (c == 0x14) {
                 def_body_ended = TRUE;
-            } else if (c == 0x1A) {
+            } else if (c == 0x1A && def_len - i >= 2) {
                 unsigned int len = def_data[i+1];
                 if (len <= 10 && len <= def_len - i - 2) {
                     i += len + 1;
@@ -359,7 +360,7 @@ static size_t transcode_bgl_blocks(const char *data, size_t data_size, DictCache
         if (block_type == 1 || block_type == 7 ||
             block_type == 10 || block_type == 11) {
 
-            unsigned int pos = 0;
+            size_t pos = 0; /* wide enough that adding a 32-bit length cannot wrap */
             unsigned int hw_len;
 
             if (block_type == 11) {
@@ -385,7 +386,7 @@ static size_t transcode_bgl_blocks(const char *data, size_t data_size, DictCache
                 for (unsigned int j = 0; j < alts_num; j++) {
                     if (pos + 4 > block_len) break;
                     unsigned int alt_len = read_be(block_data + pos, 4);
-                    pos += 4 + alt_len;
+                    pos += 4 + (size_t)alt_len;
                 }
                 if (pos + 4 > block_len) continue;
                 def_len = read_be(block_data + pos, 4);
@@ -495,6 +496,63 @@ static size_t transcode_bgl_blocks(const char *data, size_t data_size, DictCache
     return (size_t)word_count;
 }
 
+/* Decompress the blocks to a temporary file, which is mapped to parse them. */
+static gboolean bgl_build_cache(const char *path, gzFile gz, volatile gint *cancel_flag, gint expected) {
+    if (!dict_cache_ensure_dir()) return FALSE;
+    char *cache_path = dict_cache_path_for(path);
+    char *raw_path = dict_cache_temp_path_for(cache_path);
+    gboolean ok = FALSE;
+
+    struct stat src_st;
+    guint64 src_size = stat(path, &src_st) == 0 ? (guint64)src_st.st_size : 0;
+    FILE *raw = dict_cache_prepare_target_path(raw_path, src_size) ? fopen(raw_path, "wb") : NULL;
+    if (!raw) goto done;
+
+    unsigned char buf[65536];
+    int n;
+    guint64 total = 0;
+    ok = TRUE;
+    while (ok && (n = gzread(gz, buf, sizeof(buf))) > 0) {
+        total += (guint64)n;
+        if (src_size > 0 && total % (1024 * 1024) == 0) {
+            settings_scan_progress_notify(path, (int)MIN(total * 30 / src_size, 30));
+        }
+        ok = fwrite(buf, 1, (size_t)n, raw) == (size_t)n &&
+             (!cancel_flag || g_atomic_int_get(cancel_flag) == expected);
+    }
+    if (fclose(raw) != 0) ok = FALSE;
+
+    GMappedFile *map = ok ? g_mapped_file_new(raw_path, FALSE, NULL) : NULL;
+    ok = FALSE;
+    if (!map) goto done;
+
+    DictCacheBuilder *builder = NULL;
+    if (g_mapped_file_get_length(map) > 0 &&
+        dict_cache_prepare_target_path(cache_path, g_mapped_file_get_length(map))) {
+        builder = dict_cache_builder_new(cache_path, 0);
+    }
+    if (builder) {
+        TreeEntry *entries = NULL;
+        char *dict_name = NULL;
+        settings_scan_progress_notify(path, 35);
+        size_t count = transcode_bgl_blocks(g_mapped_file_get_contents(map), g_mapped_file_get_length(map),
+                                            builder, &entries, &dict_name, path, cancel_flag, expected);
+        ok = count > 0 && (!cancel_flag || g_atomic_int_get(cancel_flag) == expected);
+        if (ok) dict_cache_builder_finalize(builder, entries, count);
+        dict_cache_builder_free(builder);
+        if (ok) ok = dict_hw_index_build_from_cache(path, entries, count, dict_name);
+        g_free(entries);
+        g_free(dict_name);
+    }
+    g_mapped_file_unref(map);
+
+done:
+    g_unlink(raw_path);
+    g_free(raw_path);
+    g_free(cache_path);
+    return ok;
+}
+
 DictMmap* parse_bgl_file(const char *path, volatile gint *cancel_flag, gint expected) {
     if (cancel_flag && g_atomic_int_get(cancel_flag) != expected) return NULL;
     FILE *f = fopen(path, "rb");
@@ -521,254 +579,12 @@ DictMmap* parse_bgl_file(const char *path, volatile gint *cancel_flag, gint expe
     gzFile gz = gzdopen(fd_dup, "rb");
     if (!gz) { close(fd_dup); return NULL; }
 
-    dict_cache_ensure_dir();
-    char *cache_path = dict_cache_path_for(path);
-    gboolean cache_exists = (access(cache_path, F_OK) == 0);
-    gboolean cache_valid = cache_exists && dict_cache_is_valid(cache_path, path);
-
-    int cache_fd = -1;
-    const char *dict_data = NULL;
-    size_t dict_size = 0;
-
-    if (cache_valid) {
-        gzclose(gz);
-        printf("[BGL] Loading from cache: %s\n", cache_path);
-        cache_fd = open(cache_path, O_RDONLY);
-        if (cache_fd < 0) { g_free(cache_path); return NULL; }
-
-        struct stat st;
-        if (fstat(cache_fd, &st) < 0 || st.st_size < 16) {
-            close(cache_fd); g_free(cache_path); return NULL;
-        }
-        dict_size = st.st_size;
-        dict_data = mmap(NULL, dict_size, PROT_READ, MAP_PRIVATE, cache_fd, 0);
-        if (dict_data == MAP_FAILED) {
-            close(cache_fd); g_free(cache_path); return NULL;
-        }
-
-        DictMmap *dict = g_new0(DictMmap, 1);
-        dict->fd = cache_fd;
-        close(dict->fd);
-        dict->fd = -1;
-        dict->tmp_file = NULL;
-        dict->data = dict_data;
-        dict->size = dict_size;
-        dict->resource_dir = find_bgl_resource_dir(path);
-        char *hw_path = dict_hw_index_path_for(path);
-        dict->index = flat_index_open(hw_path);
-        g_free(hw_path);
-        if (dict->index) {
-            const char *m_name = flat_index_get_metadata(dict->index, "dict_name");
-            if (m_name) dict->name = g_strdup(m_name);
-        }
-        if (dict_cache_is_compressed(dict->data, dict->size)) {
-            dict->is_compressed = TRUE;
-            dict->chunk_reader = dict_chunk_reader_new(dict->data, dict->size, (const DictCacheHeader*)dict->data);
-        }
-
-        if (!dict->index || dict->index->count == 0) {
-            fprintf(stderr, "[BGL] Cache invalid structure. Rebuilding completely.\n");
-            flat_index_close(dict->index);
-            if (dict->chunk_reader) dict_chunk_reader_free(dict->chunk_reader);
-            g_free(dict->resource_dir);
-            g_free(dict->name);
-            munmap((void*)dict->data, dict->size);
-            g_free(dict);
-            dict_data = NULL;
-            // fallthrough and rebuild!
-            cache_valid = FALSE;
-            fd_dup = open(path, O_RDONLY);
-            if (fd_dup < 0) { g_free(cache_path); return NULL; }
-            lseek(fd_dup, gz_offset, SEEK_SET);
-            gz = gzdopen(fd_dup, "rb");
-            if (!gz) { close(fd_dup); g_free(cache_path); return NULL; }
-        } else {
-            g_free(cache_path);
-            return dict;
-        }
-    }
-
-    if (!cache_valid) {
+    DictMmap *dict = dict_mmap_open_cached(path);
+    if (!dict) {
         printf("[BGL] Transcoding and building UTF-8 cache from source: %s\n", path);
-
-        char *hw_path = dict_hw_index_path_for(path);
-
-        int64_t total_src_size = 0;
-        {
-            struct stat src_st;
-            if (stat(path, &src_st) == 0) total_src_size = src_st.st_size;
-        }
-
-        char *tmp_raw = g_strconcat(cache_path, ".raw", NULL);
-        if (!dict_cache_prepare_target_path(tmp_raw, total_src_size > 0 ? (guint64) total_src_size : 0)) {
-            gzclose(gz);
-            g_free(tmp_raw);
-            g_free(hw_path);
-            g_free(cache_path);
-            return NULL;
-        }
-        FILE *tf = fopen(tmp_raw, "wb");
-        if (!tf) { gzclose(gz); g_free(tmp_raw); g_free(hw_path); g_free(cache_path); return NULL; }
-
-        unsigned char buf[65536];
-        int n;
-        int64_t total_transferred = 0;
-
-        while ((n = gzread(gz, buf, sizeof(buf))) > 0) {
-            total_transferred += n;
-            if (total_src_size > 0 && (total_transferred % (1024 * 1024)) == 0) {
-                int pct = (int)(total_transferred * 30 / total_src_size); /* 30% for extraction */
-                settings_scan_progress_notify(path, pct);
-            }
-            if (cancel_flag && g_atomic_int_get(cancel_flag) != expected) {
-                gzclose(gz); fclose(tf); unlink(tmp_raw); g_free(tmp_raw); g_free(hw_path); g_free(cache_path); return NULL;
-            }
-            fwrite(buf, 1, n, tf);
-        }
-        gzclose(gz);
-        fclose(tf);
-
-        int raw_fd = open(tmp_raw, O_RDONLY);
-        if (raw_fd < 0) {
-            unlink(tmp_raw);
-            g_free(tmp_raw);
-            g_free(hw_path);
-            g_free(cache_path);
-            return NULL;
-        }
-        struct stat raw_st;
-        if (fstat(raw_fd, &raw_st) < 0 || raw_st.st_size == 0) {
-            close(raw_fd);
-            unlink(tmp_raw);
-            g_free(tmp_raw);
-            g_free(hw_path);
-            g_free(cache_path);
-            return NULL;
-        }
-        const char *raw_data = mmap(NULL, raw_st.st_size, PROT_READ, MAP_PRIVATE, raw_fd, 0);
-        if (raw_data == MAP_FAILED) {
-            close(raw_fd);
-            unlink(tmp_raw);
-            g_free(tmp_raw);
-            g_free(hw_path);
-            g_free(cache_path);
-            return NULL;
-        }
-
-        if (!dict_cache_prepare_target_path(cache_path, (guint64) raw_st.st_size)) {
-            munmap((void*)raw_data, raw_st.st_size);
-            close(raw_fd);
-            unlink(tmp_raw);
-            g_free(tmp_raw);
-            g_free(hw_path);
-            g_free(cache_path);
-            return NULL;
-        }
-        DictCacheBuilder *builder = dict_cache_builder_new(cache_path, 0);
-        if (!builder) {
-            munmap((void*)raw_data, raw_st.st_size);
-            close(raw_fd);
-            unlink(tmp_raw);
-            g_free(tmp_raw);
-            g_free(hw_path);
-            g_free(cache_path);
-            return NULL;
-        }
-
-        TreeEntry *entries = NULL;
-        char *dict_name = NULL;
-        settings_scan_progress_notify(path, 35);
-        size_t entry_count = transcode_bgl_blocks(raw_data, raw_st.st_size, builder, &entries, &dict_name, path, cancel_flag, expected);
-
-        munmap((void*)raw_data, raw_st.st_size);
-        close(raw_fd);
-        unlink(tmp_raw);
-        g_free(tmp_raw);
-
-        if (entry_count > 0 && entries) {
-            dict_cache_builder_flush(builder);
-
-            dict_cache_builder_finalize(builder, entries, (uint64_t)entry_count);
-
-            /* Build SQLite headword index */
-            if (hw_path) {
-                int hw_fd = open(cache_path, O_RDONLY);
-                if (hw_fd >= 0) {
-                    struct stat hw_st;
-                    if (fstat(hw_fd, &hw_st) == 0 && hw_st.st_size > 0) {
-                        const char *hw_map = mmap(NULL, (size_t)hw_st.st_size, PROT_READ, MAP_PRIVATE, hw_fd, 0);
-                        if (hw_map != MAP_FAILED) {
-                            DictHwBuilder *hw = dict_hw_builder_new(hw_path);
-                            if (hw) {
-                                for (size_t i = 0; i < entry_count; i++) {
-                                    dict_hw_builder_add(hw,
-                                        hw_map + entries[i].h_off,
-                                        entries[i].h_len,
-                                        entries[i].d_off,
-                                        entries[i].d_len);
-                                }
-                                dict_hw_builder_set_metadata(hw, "source_path", path);
-                                if (dict_name) dict_hw_builder_set_metadata(hw, "dict_name", dict_name);
-                                dict_hw_builder_finalize(hw);
-                                struct stat hw_src_st;
-                                if (stat(path, &hw_src_st) == 0) {
-                                    struct utimbuf times = { .actime = hw_src_st.st_mtime, .modtime = hw_src_st.st_mtime };
-                                    utime(hw_path, &times);
-                                }
-                            }
-                            munmap((void*)hw_map, (size_t)hw_st.st_size);
-                        }
-                    }
-                    close(hw_fd);
-                }
-                const char *hw_sources[] = { path };
-                dict_cache_sync_mtime(hw_path, hw_sources, 1);
-            }
-        }
-        dict_cache_builder_free(builder);
-        g_free(entries);
-
-        struct stat src_st;
-        if (stat(path, &src_st) == 0) {
-            struct utimbuf times;
-            times.actime = src_st.st_mtime;
-            times.modtime = src_st.st_mtime;
-            utime(cache_path, &times);
-        }
-
-        cache_fd = open(cache_path, O_RDONLY);
-        if (cache_fd < 0) { g_free(hw_path); g_free(cache_path); return NULL; }
-        struct stat st;
-        fstat(cache_fd, &st);
-        dict_size = st.st_size;
-        dict_data = mmap(NULL, dict_size, PROT_READ, MAP_PRIVATE, cache_fd, 0);
-        if (dict_data == MAP_FAILED) {
-            close(cache_fd);
-            g_free(hw_path);
-            g_free(cache_path);
-            return NULL;
-        }
-
-        DictMmap *dict = g_new0(DictMmap, 1);
-        dict->fd = cache_fd;
-        close(dict->fd);
-        dict->fd = -1;
-        dict->tmp_file = NULL;
-        dict->data = dict_data;
-        dict->size = dict_size;
-        dict->name = dict_name;
-        dict->resource_dir = find_bgl_resource_dir(path);
-        dict->index = flat_index_open(hw_path);
-        g_free(hw_path);
-        if (dict_cache_is_compressed(dict->data, dict->size)) {
-            dict->is_compressed = TRUE;
-            dict->chunk_reader = dict_chunk_reader_new(dict->data, dict->size, (const DictCacheHeader*)dict->data);
-        }
-
-        g_free(cache_path);
-        printf("[BGL] Loaded %zu entries from %s\n", dict->index ? dict->index->count : 0, path);
-        return dict;
+        if (bgl_build_cache(path, gz, cancel_flag, expected)) dict = dict_mmap_open_cached(path);
     }
-    g_free(cache_path);
-    return NULL;
+    gzclose(gz);
+    if (dict) dict->resource_dir = find_bgl_resource_dir(path);
+    return dict;
 }

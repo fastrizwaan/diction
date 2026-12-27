@@ -63,6 +63,10 @@ char* wiki_fetch_article(DictMmap *dict, const char *query, GError **error);
 char* wiki_clean_html(const char *base_url, const char *raw_html);
 const char* mdx_get_definition_on_the_fly(DictMmap *dict, const FlatTreeEntry *entry, size_t *out_len, char **out_to_free);
 const char* xdxf_get_definition_on_the_fly(DictMmap *dict, const FlatTreeEntry *entry, size_t *out_len, char **out_to_free);
+/* Follow the @@@LINK= redirects of an MDX entry to the position of the article.
+ * If a target does not exist, returns (size_t)-1 and its name in missing_target,
+ * which may be NULL (caller must g_free). */
+size_t mdx_resolve_link(DictMmap *dict, size_t pos, char **missing_target);
 void mdx_free_context(void *ctx_ptr);
 void mdx_ensure_context(DictMmap *dict);
 void mdx_ensure_resources(DictMmap *dict);
@@ -72,6 +76,14 @@ void dict_mmap_close(DictMmap *dict);
 /* mmap a source file read-only into source_mmap/source_size. On failure both
  * are left cleared, so callers only need to test source_mmap. */
 gboolean dict_mmap_map_source(DictMmap *dict, const char *path);
+
+/* Open the definition cache and headword index of a dictionary whose text was
+ * copied into the cache. NULL if either is missing, outdated, damaged or empty. */
+DictMmap *dict_mmap_open_cached(const char *path);
+
+/* Open a source file for random access to definitions: dictzip files directly,
+ * other gzip files through a decompressed copy in the cache, the rest mapped. */
+gboolean dict_mmap_open_source(DictMmap *dict, const char *path);
 
 /* Lazy loading helpers */
 void dict_mmap_ensure_source(DictMmap *dict);

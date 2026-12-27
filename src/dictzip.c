@@ -272,3 +272,7 @@ uint64_t dictzip_get_uncompressed_size(DictZip *dz) {
     g_mutex_unlock(&dz->dz_mutex);
     return ru32(buf);
 }
+
+uint64_t dictzip_get_capacity(DictZip *dz) {
+    return dz ? (uint64_t)dz->chcnt * dz->chlen : 0;
+}

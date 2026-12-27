@@ -14,6 +14,7 @@
  */
 
 #include "dict-fts-index.h"
+#include "flat-index.h"
 #include "dict-cache.h"
 #include <sqlite3.h>
 #include <glib.h>
@@ -40,7 +41,7 @@
 char* dict_fts_sqlite_path_for(const char *dict_path)
 {
     if (!dict_path) return NULL;
-    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, dict_path, -1);
+    char *hash = dict_cache_key_for(dict_path);
     const char *base = dict_cache_base_dir();
     char *fname = g_strdup_printf("%s.sqlite", hash);
     char *path  = g_build_filename(base, "diction", "fts", fname, NULL);
@@ -52,7 +53,16 @@ char* dict_fts_sqlite_path_for(const char *dict_path)
 bool dict_fts_index_exists(const char *dict_path)
 {
     char *p = dict_fts_sqlite_path_for(dict_path);
-    bool ok  = p && g_file_test(p, G_FILE_TEST_EXISTS);
+    /* Rows refer to positions in the headword index. That takes the time of the
+     * newest source file when it is rebuilt, so an older full-text index would
+     * match the wrong entries. */
+    char *hw_path = dict_hw_index_path_for(dict_path);
+    GStatBuf fts_st, src_st;
+    bool ok = p && g_stat(p, &fts_st) == 0;
+    if (ok && (g_stat(hw_path, &src_st) == 0 || g_stat(dict_path, &src_st) == 0)) {
+        ok = fts_st.st_mtime >= src_st.st_mtime;
+    }
+    g_free(hw_path);
     g_free(p);
     return ok;
 }

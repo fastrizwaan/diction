@@ -262,6 +262,9 @@ static gboolean handle_get_result_metas(
                 while (curr) {
                     if (g_strcmp0(curr->dict_id, dict_id) == 0 && curr->dict && curr->dict->index) {
                         size_t match_pos = flat_index_search_fast(curr->dict->index, term);
+                        if (match_pos != (size_t)-1 && curr->format == DICT_FORMAT_MDX) {
+                            match_pos = mdx_resolve_link(curr->dict, match_pos, NULL);
+                        }
                         if (match_pos != (size_t)-1) {
                             const FlatTreeEntry *entry = flat_index_get(curr->dict->index, match_pos);
                             if (entry) {

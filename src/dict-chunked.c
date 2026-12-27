@@ -95,7 +95,7 @@ struct DictChunkReader {
     const char *mmap_data;
     size_t mmap_size;
     DictCacheHeader header;
-    const uint64_t *chunk_table;
+    uint64_t *chunk_table; /* owned copy: the table is not aligned in the file */
     ZSTD_DCtx *dctx;
     
     /* Simple LRU cache for 1 chunk */
@@ -110,8 +110,7 @@ DictChunkReader* dict_chunk_reader_new(const char *mmap_data, size_t mmap_size, 
     if (mmap_size < sizeof(DictCacheHeader)) return NULL;
     if (header->version != DICT_CACHE_VERSION) return NULL;
     if (header->chunk_table_off > mmap_size) return NULL;
-    if (header->chunk_count > 0 &&
-        header->chunk_table_off + header->chunk_count * sizeof(uint64_t) > mmap_size) {
+    if (header->chunk_count > (mmap_size - header->chunk_table_off) / sizeof(uint64_t)) {
         return NULL;
     }
     
@@ -119,7 +118,8 @@ DictChunkReader* dict_chunk_reader_new(const char *mmap_data, size_t mmap_size, 
     r->mmap_data = mmap_data;
     r->mmap_size = mmap_size;
     r->header = *header;
-    r->chunk_table = (const uint64_t*)(mmap_data + header->chunk_table_off);
+    r->chunk_table = g_memdup2(mmap_data + header->chunk_table_off,
+                               (gsize)header->chunk_count * sizeof(uint64_t));
     r->dctx = ZSTD_createDCtx();
     r->cached_chunk_idx = (uint32_t)-1;
     r->cached_chunk_data = g_malloc(DICT_CHUNK_SIZE);
@@ -199,6 +199,7 @@ void dict_chunk_reader_free(DictChunkReader *r) {
         g_mutex_clear(&r->mutex);
         ZSTD_freeDCtx(r->dctx);
         g_free(r->cached_chunk_data);
+        g_free(r->chunk_table);
         g_free(r);
     }
 }

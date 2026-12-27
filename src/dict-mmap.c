@@ -65,3 +65,53 @@ gboolean dict_mmap_map_source(DictMmap *dict, const char *path) {
     close(fd);
     return dict->source_mmap != NULL;
 }
+
+gboolean dict_mmap_open_source(DictMmap *dict, const char *path) {
+    size_t len = strlen(path);
+    if (len <= 3 || g_ascii_strcasecmp(path + len - 3, ".dz") != 0) {
+        return dict_mmap_map_source(dict, path);
+    }
+
+    dict->source_dz = dictzip_open(path);
+    if (dict->source_dz) return TRUE;
+
+    char *plain = dict_cache_plain_copy(path);
+    gboolean ok = plain && dict_mmap_map_source(dict, plain);
+    g_free(plain);
+    return ok;
+}
+
+DictMmap *dict_mmap_open_cached(const char *path) {
+    if (!dict_cache_pair_is_valid(path)) return NULL;
+
+    char *cache_path = dict_cache_path_for(path);
+    char *hw_path = dict_hw_index_path_for(path);
+    DictMmap *dict = g_new0(DictMmap, 1);
+    dict->fd = -1;
+
+    int fd = open(cache_path, O_RDONLY);
+    struct stat st;
+    if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 0) {
+        void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (map != MAP_FAILED) {
+            dict->data = map;
+            dict->size = (size_t)st.st_size;
+        }
+    }
+    if (fd >= 0) close(fd); /* the mapping stays valid */
+
+    if (dict->data && dict_cache_is_compressed(dict->data, dict->size)) {
+        dict->is_compressed = TRUE;
+        dict->chunk_reader = dict_chunk_reader_new(dict->data, dict->size, (const DictCacheHeader*)dict->data);
+    }
+    if (dict->chunk_reader) dict->index = flat_index_open(hw_path);
+    g_free(cache_path);
+    g_free(hw_path);
+
+    if (!dict->index || dict->index->count == 0 || !flat_index_validate(dict->index)) {
+        dict_mmap_close(dict);
+        return NULL;
+    }
+    dict->name = g_strdup(flat_index_get_metadata(dict->index, "dict_name"));
+    return dict;
+}

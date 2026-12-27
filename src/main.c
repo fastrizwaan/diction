@@ -1187,10 +1187,16 @@ static void sidebar_search_task_func(GTask *task, gpointer source_object, gpoint
                 char *word_key = g_utf8_casefold(clean_word, -1);
                 
                 if (!g_str_has_prefix(word_key, state->query_key)) {
+                    /* The index sorts by its own key, which ignores more than this
+                     * comparison does, so matches may follow until that key changes. */
+                    gboolean past_prefix = !flat_index_key_has_prefix(raw_word, raw_len, state->query);
                     g_free(raw_word);
                     g_free(word_key);
                     if (clean_word) g_free(clean_word);
-                    break; /* Alphabetical prefix boundary crossed, stop scanning this dictionary */
+                    if (past_prefix) break;
+                    pos++;
+                    if (pos >= flat_index_count(entry->dict->index)) break;
+                    continue;
                 }
 
                 SearchBucket bucket;
@@ -3276,44 +3282,30 @@ static char* render_entry_def_to_html(DictEntry *entry, size_t pos, const char *
     const FlatTreeEntry *res = flat_index_get(entry->dict->index, pos);
     if (!res) return NULL;
 
-    char *to_free = NULL;
-    size_t def_len = 0;
-    const char *def_ptr = dict_get_definition(entry->dict, res, &def_len, &to_free);
     size_t final_pos = pos;
-
-    if (!def_ptr) return NULL;
-
-    if (entry->format == DICT_FORMAT_MDX && def_len > 8 && g_str_has_prefix(def_ptr, "@@@LINK=")) {
-        char link_target[1024];
-        const char *lp = def_ptr + 8;
-        size_t l = 0;
-        while (l < sizeof(link_target) - 1 && l < (def_len - 8) && lp[l] != '\r' && lp[l] != '\n' && lp[l] != '\0') {
-            link_target[l] = lp[l];
-            l++;
-        }
-        link_target[l] = '\0';
-
-        size_t red_pos = flat_index_search(entry->dict->index, link_target);
-        if (red_pos != (size_t)-1) {
-            const FlatTreeEntry *red_res = flat_index_get(entry->dict->index, red_pos);
-            if (red_res) {
-                if (to_free) g_free(to_free);
-                to_free = NULL;
-                def_ptr = dict_get_definition(entry->dict, red_res, &def_len, &to_free);
-                final_pos = red_pos;
-            }
-        } else {
+    if (entry->format == DICT_FORMAT_MDX) {
+        char *missing = NULL;
+        final_pos = mdx_resolve_link(entry->dict, pos, &missing);
+        if (final_pos == (size_t)-1) {
             /* Redirect target not found — render a clickable link instead of raw text */
-            char *escaped_target = g_markup_escape_text(link_target, -1);
-            char *uri_target = g_uri_escape_string(link_target, NULL, FALSE);
+            char *escaped_target = g_markup_escape_text(missing, -1);
+            char *uri_target = g_uri_escape_string(missing, NULL, FALSE);
             char *redirect_html = g_strdup_printf(
                 "<p style='margin:0.5em 0;'>&#8594; <a href='dict://%s'>%s</a></p>",
                 uri_target, escaped_target);
             g_free(escaped_target);
             g_free(uri_target);
+            g_free(missing);
             return redirect_html;
         }
+        res = flat_index_get(entry->dict->index, final_pos);
+        if (!res) return NULL;
     }
+
+    char *to_free = NULL;
+    size_t def_len = 0;
+    const char *def_ptr = dict_get_definition(entry->dict, res, &def_len, &to_free);
+    if (!def_ptr) return NULL;
 
     dict_mmap_ensure_resources(entry->dict);
     dict_render_set_resource_reader(entry->dict->resource_reader);
@@ -6827,11 +6819,7 @@ static int run_cli_search(const char *query, const char *in_dict) {
     }
 
     /* 2. If in_dict is a path to a file, load it specifically if not present */
-    if (in_dict && (g_str_has_suffix(in_dict, ".dsl") || g_str_has_suffix(in_dict, ".dz") || 
-                    g_str_has_suffix(in_dict, ".mdx") || g_str_has_suffix(in_dict, ".bgl") ||
-                    g_str_has_suffix(in_dict, ".slob") || g_str_has_suffix(in_dict, ".xdxf") ||
-                    g_str_has_suffix(in_dict, ".xdxf.dz") || g_str_has_suffix(in_dict, ".index") ||
-                    g_str_has_suffix(in_dict, ".dct"))) {
+    if (in_dict && dict_detect_format(in_dict) != DICT_FORMAT_UNKNOWN) {
         struct stat st;
         if (stat(in_dict, &st) == 0 && S_ISREG(st.st_mode)) {
             gboolean already_loaded = FALSE;

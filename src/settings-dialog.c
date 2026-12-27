@@ -595,8 +595,8 @@ static gpointer fts_build_worker(gpointer user_data)
             const FlatTreeEntry *ent = flat_index_get(dmmap->index, original_idx);
             if (!ent) continue;
 
-            const char *hw  = dmmap->index->headword_buf + ent->h_off;
-            gsize        hwl = ent->h_len;
+            size_t       hwl = 0;
+            char        *hw  = flat_index_get_headword(dmmap->index, original_idx, &hwl);
             const char *def = NULL;
             gsize        dl  = 0;
             char        *to_free = NULL;
@@ -606,6 +606,7 @@ static gpointer fts_build_worker(gpointer user_data)
             }
 
             dict_fts_builder_add(builder, (guint)original_idx, hw, hwl, def, dl);
+            g_free(hw);
             g_free(to_free);
 
             batch++;

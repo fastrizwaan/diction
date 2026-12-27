@@ -12,7 +12,7 @@
 char* dict_hw_index_path_for(const char *dict_path)
 {
     if (!dict_path) return NULL;
-    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, dict_path, -1);
+    char *hash = dict_cache_key_for(dict_path);
     const char *base = dict_cache_base_dir();
     char *path = g_build_filename(base, "diction", "hw", hash, NULL);
     g_free(hash);
@@ -135,6 +135,18 @@ char* build_norm_key(const char *raw, size_t raw_len, size_t *out_len)
     build_norm_key_gstring(raw, raw_len, o);
     *out_len = o->len;
     return g_string_free(o, FALSE);
+}
+
+
+bool flat_index_key_has_prefix(const char *raw, size_t raw_len, const char *prefix)
+{
+    size_t key_len = 0, prefix_len = 0;
+    char *key = build_norm_key(raw, raw_len, &key_len);
+    char *norm_prefix = build_norm_key(prefix, strlen(prefix), &prefix_len);
+    bool match = key_len >= prefix_len && memcmp(key, norm_prefix, prefix_len) == 0;
+    g_free(key);
+    g_free(norm_prefix);
+    return match;
 }
 
 
@@ -280,7 +292,7 @@ FlatIndex* flat_index_open(const char *db_path)
 
     if (sqlite3_prepare_v2(db, "SELECT rowid-1 FROM entries WHERE normalized = ? ORDER BY rowid ASC LIMIT 1;", -1, (sqlite3_stmt**)&idx->stmt_search, NULL) != SQLITE_OK ||
         sqlite3_prepare_v2(db, "SELECT headword, d_off, d_len FROM entries WHERE rowid = ?+1;", -1, (sqlite3_stmt**)&idx->stmt_get, NULL) != SQLITE_OK ||
-        sqlite3_prepare_v2(db, "SELECT rowid-1 FROM entries WHERE normalized >= ? LIMIT 1;", -1, (sqlite3_stmt**)&idx->stmt_prefix, NULL) != SQLITE_OK) {
+        sqlite3_prepare_v2(db, "SELECT rowid-1 FROM entries WHERE normalized >= ? ORDER BY normalized, rowid LIMIT 1;", -1, (sqlite3_stmt**)&idx->stmt_prefix, NULL) != SQLITE_OK) {
         flat_index_close(idx);
         return NULL;
     }
@@ -486,7 +498,7 @@ bool flat_index_get_entry(const FlatIndex *idx, size_t pos, FlatTreeEntry *out_e
     sqlite3_reset(st);
     sqlite3_bind_int64(st, 1, (sqlite3_int64)pos);
     if (sqlite3_step(st) == SQLITE_ROW) {
-        out_entry->d_off = (uint32_t)sqlite3_column_int64(st, 1);
+        out_entry->d_off = (uint64_t)sqlite3_column_int64(st, 1);
         out_entry->d_len = (uint32_t)sqlite3_column_int64(st, 2);
         out_entry->h_off = 0;
         out_entry->h_len = (uint32_t)sqlite3_column_bytes(st, 0);

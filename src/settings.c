@@ -388,10 +388,10 @@ static void remove_cache_artifacts_for_path(const char *path) {
         return;
     }
 
-    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, path, -1);
+    char *hash = dict_cache_key_for(path);
     const char *cache_base = g_get_user_cache_dir();
     char *cache_path = dict_cache_path_for(path);
-    char *resource_dir = g_build_filename(cache_base, "diction", "resources", hash, NULL);
+    char *resource_dir = dict_cache_resource_dir_for(path);
     char *fts_db_path = g_build_filename(cache_base, "diction", "fts", hash, NULL);
     char *fts_sqlite_path = g_strdup_printf("%s.sqlite", fts_db_path);
     char *hw_path = g_build_filename(cache_base, "diction", "hw", hash, NULL);
@@ -401,16 +401,16 @@ static void remove_cache_artifacts_for_path(const char *path) {
     remove_path_recursive(fts_sqlite_path);
     remove_path_recursive(hw_path);
 
-    /* Clean up XDXF-specific cache artifacts */
-    char *xdxf_res = g_strdup_printf("%s.res", cache_path);
-    char *xdxf_meta = g_strdup_printf("%s.meta", cache_path);
-    char *cache_tmp = g_strdup_printf("%s.tmp", cache_path);
+    /* Extracted XDXF files, failure marker and decompressed copy */
+    char *xdxf_res = g_strdup_printf("%s.res", hw_path);
+    char *cache_fail = g_strdup_printf("%s.fail", cache_path);
+    char *cache_plain = g_strdup_printf("%s.plain", cache_path);
     remove_path_recursive(xdxf_res);
-    remove_path_recursive(xdxf_meta);
-    remove_path_recursive(cache_tmp);
+    remove_path_recursive(cache_fail);
+    remove_path_recursive(cache_plain);
     g_free(xdxf_res);
-    g_free(xdxf_meta);
-    g_free(cache_tmp);
+    g_free(cache_fail);
+    g_free(cache_plain);
 
     /* Also clean up icon cache entries */
     char *icon_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, path, -1);
@@ -1719,30 +1719,6 @@ gboolean settings_import_dictionary(AppSettings *settings, const char *src_path)
         g_free(basename);
         return FALSE;
     }
-
-    /* Attempt to copy existing cache for src -> dest (reuse cache if present) */
-    char *src_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, src_path, -1);
-    char *dst_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, dest, -1);
-    const char *cache_base = g_get_user_cache_dir();
-    char *src_cache = g_build_filename(cache_base, "diction", "dicts", src_hash, NULL);
-    char *dst_cache = g_build_filename(cache_base, "diction", "dicts", dst_hash, NULL);
-    g_free(src_hash);
-    g_free(dst_hash);
-
-    if (g_file_test(src_cache, G_FILE_TEST_EXISTS) && !g_file_test(dst_cache, G_FILE_TEST_EXISTS)) {
-        GError *cerr = NULL;
-        GFile *fcsrc = g_file_new_for_path(src_cache);
-        GFile *fcdst = g_file_new_for_path(dst_cache);
-        gboolean cok = g_file_copy(fcsrc, fcdst, G_FILE_COPY_NONE, NULL, NULL, NULL, &cerr);
-        if (!cok && cerr) {
-            g_error_free(cerr);
-        }
-        g_object_unref(fcsrc);
-        g_object_unref(fcdst);
-    }
-
-    g_free(src_cache);
-    g_free(dst_cache);
 
     char *name = settings_resolve_dictionary_name(dest);
 

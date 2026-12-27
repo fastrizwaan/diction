@@ -34,15 +34,15 @@ typedef enum {
 } SlobCompression;
 
 typedef struct {
-    char *encoding;
     SlobCompression compression;
-    uint32_t blob_count;
-    uint64_t store_offset;
-    uint64_t file_size;
+    char *title;
     uint32_t refs_count;
-    uint64_t refs_offset;
+    const unsigned char *refs;      /* refs_count offsets relative to refs_data */
+    const unsigned char *refs_data;
     uint32_t items_count;
-    uint64_t items_offset;
+    const unsigned char *items;     /* items_count offsets relative to items_data */
+    const unsigned char *items_data;
+    const unsigned char *end;
 } SlobHeader;
 
 /* Endianness helpers (SLOB is Big Endian) */
@@ -60,20 +60,20 @@ static uint64_t read_u64be(const unsigned char *p) {
 }
 
 static char* read_slob_text(const unsigned char **p, const unsigned char *end) {
-    if (*p + 2 > end) return NULL;
+    if (end - *p < 2) return NULL;
     uint16_t len = read_u16be(*p);
     *p += 2;
-    if (*p + len > end) return NULL;
+    if (end - *p < len) return NULL;
     char *s = g_strndup((const char*)*p, len);
     *p += len;
     return s;
 }
 
 static char* read_slob_tinytext(const unsigned char **p, const unsigned char *end) {
-    if (*p + 1 > end) return NULL;
+    if (end - *p < 1) return NULL;
     uint8_t len = **p;
     *p += 1;
-    if (*p + len > end) return NULL;
+    if (end - *p < len) return NULL;
     char *s = g_strndup((const char*)*p, len);
     *p += len;
     return s;
@@ -108,7 +108,8 @@ static unsigned char* slob_decompress(SlobCompression comp, const unsigned char 
     if (comp == SLOB_COMP_ZSTD) {
         size_t dSize = ZSTD_getFrameContentSize(src, src_len);
         if (dSize == ZSTD_CONTENTSIZE_ERROR || dSize == ZSTD_CONTENTSIZE_UNKNOWN) dSize = src_len * 5 + 1024;
-        unsigned char *dst = g_malloc(dSize);
+        unsigned char *dst = g_try_malloc(dSize); /* size taken from the file */
+        if (!dst) return NULL;
         size_t actual = ZSTD_decompress(dst, dSize, src, src_len);
         while (ZSTD_isError(actual) && ZSTD_getErrorCode(actual) == ZSTD_error_dstSize_tooSmall) {
             dSize *= 2;
@@ -155,7 +156,7 @@ static unsigned char* slob_decompress(SlobCompression comp, const unsigned char 
         unsigned int cap = (unsigned int)src_len * 5 + 1024;
         unsigned char *dst = g_malloc(cap);
         int ret = BZ2_bzBuffToBuffDecompress((char*)dst, &cap, (char*)src, (unsigned int)src_len, 0, 0);
-        if (ret == BZ_OUTBUFF_FULL) {
+        while (ret == BZ_OUTBUFF_FULL && cap < (1u << 30)) {
             cap *= 4;
             dst = g_realloc(dst, cap);
             ret = BZ2_bzBuffToBuffDecompress((char*)dst, &cap, (char*)src, (unsigned int)src_len, 0, 0);
@@ -186,7 +187,7 @@ static char* slob_res_get(ResourceReader *reader, const char *name) {
     size_t pos = flat_index_search(backend->dm->index, name);
     if (pos != (size_t)-1) {
         const TreeEntry *entry = flat_index_get(backend->dm->index, pos);
-        if (!entry) return NULL;
+        if (!entry) { g_free(dest_path); return NULL; }
         size_t len = 0;
         char *to_free = NULL;
         const char *data = NULL;
@@ -234,265 +235,200 @@ static void slob_res_close(ResourceReader *reader) {
     g_free(backend);
 }
 
-DictMmap* parse_slob_file(const char *path, volatile gint *cancel_flag, gint expected) {
-    (void)cancel_flag; (void)expected;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return NULL;
-    struct stat st_file;
-    if (fstat(fd, &st_file) < 0) { close(fd); return NULL; }
-    void *map = mmap(NULL, st_file.st_size, PROT_READ, MAP_SHARED, fd, 0);
-    if (map == MAP_FAILED) { close(fd); return NULL; }
-    
-    const unsigned char *p = map;
-    const unsigned char *end = p + st_file.st_size;
+/* Parse the header and locate the tables. FALSE if the file is not a slob or is
+ * truncated; hdr->title must be freed either way. */
+static gboolean slob_read_header(const unsigned char *map, size_t size, SlobHeader *hdr) {
+    const unsigned char *p = map, *end = map + size;
+    hdr->end = end;
+    if (size < 8 + 16 || memcmp(p, SLOB_MAGIC, 8) != 0) return FALSE;
+    p += 8 + 16; /* magic, UUID */
 
-    if (st_file.st_size < 8 || memcmp(p, SLOB_MAGIC, 8) != 0) {
-        munmap(map, st_file.st_size); close(fd); return NULL;
-    }
-    p += 8; p += 16; // skip magic and UUID
-
-    SlobHeader hdr = {0};
-    hdr.encoding = read_slob_tinytext(&p, end);
+    char *encoding = read_slob_tinytext(&p, end);
     char *compr = read_slob_tinytext(&p, end);
-    if (g_ascii_strcasecmp(compr, "none") == 0 || !compr || !*compr) hdr.compression = SLOB_COMP_NONE;
-    else if (g_ascii_strcasecmp(compr, "zlib") == 0) hdr.compression = SLOB_COMP_ZLIB;
-    else if (g_ascii_strcasecmp(compr, "bz2") == 0) hdr.compression = SLOB_COMP_BZ2;
-    else if (g_ascii_strcasecmp(compr, "lzma2") == 0) hdr.compression = SLOB_COMP_LZMA2;
-    else if (g_ascii_strcasecmp(compr, "zstd") == 0) hdr.compression = SLOB_COMP_ZSTD;
-    else hdr.compression = SLOB_COMP_UNKNOWN;
+    gboolean ok = encoding && compr;
+    if (ok) {
+        if (!*compr || g_ascii_strcasecmp(compr, "none") == 0) hdr->compression = SLOB_COMP_NONE;
+        else if (g_ascii_strcasecmp(compr, "zlib") == 0) hdr->compression = SLOB_COMP_ZLIB;
+        else if (g_ascii_strcasecmp(compr, "bz2") == 0) hdr->compression = SLOB_COMP_BZ2;
+        else if (g_ascii_strcasecmp(compr, "lzma2") == 0) hdr->compression = SLOB_COMP_LZMA2;
+        else if (g_ascii_strcasecmp(compr, "zstd") == 0) hdr->compression = SLOB_COMP_ZSTD;
+        else hdr->compression = SLOB_COMP_UNKNOWN;
+    }
+    g_free(encoding);
     g_free(compr);
+    if (!ok || p >= end) return FALSE;
 
-    uint8_t tags_count = *p++;
-    char *title = NULL;
-    for (int i = 0; i < tags_count; i++) {
+    for (int tags = *p++; tags > 0; tags--) {
         char *key = read_slob_tinytext(&p, end);
         char *val = read_slob_tinytext(&p, end);
-        if (key && (g_ascii_strcasecmp(key, "label") == 0 || g_ascii_strcasecmp(key, "title") == 0)) {
-            if (!title) title = g_strdup(val);
+        if (key && val && !hdr->title &&
+            (g_ascii_strcasecmp(key, "label") == 0 || g_ascii_strcasecmp(key, "title") == 0)) {
+            hdr->title = g_steal_pointer(&val);
         }
-        g_free(key); g_free(val);
+        ok = key != NULL;
+        g_free(key);
+        g_free(val);
+        if (!ok) return FALSE;
     }
-    uint8_t content_types_count = *p++;
-    for (int i = 0; i < content_types_count; i++) {
+
+    if (p >= end) return FALSE;
+    for (int types = *p++; types > 0; types--) {
         char *type = read_slob_text(&p, end);
+        if (!type) return FALSE;
         g_free(type);
     }
 
-    if (p + 4 + 8 + 8 + 4 > end) { munmap(map, st_file.st_size); close(fd); g_free(title); return NULL; }
-    hdr.blob_count = read_u32be(p); p += 4;
-    hdr.store_offset = read_u64be(p); p += 8;
-    hdr.file_size = read_u64be(p); p += 8;
-    hdr.refs_count = read_u32be(p); p += 4;
-    hdr.refs_offset = p - (unsigned char*)map;
+    if (end - p < 4 + 8 + 8 + 4) return FALSE;
+    uint64_t store_offset = read_u64be(p + 4); /* after the blob count */
+    hdr->refs_count = read_u32be(p + 4 + 8 + 8);
+    hdr->refs = p + 4 + 8 + 8 + 4;
+    if ((uint64_t)(end - hdr->refs) < (uint64_t)hdr->refs_count * 8) return FALSE;
+    hdr->refs_data = hdr->refs + (uint64_t)hdr->refs_count * 8;
 
-    const unsigned char *store_p = (unsigned char*)map + hdr.store_offset;
-    if (store_p + 4 > end) { munmap(map, st_file.st_size); close(fd); g_free(title); return NULL; }
-    hdr.items_count = read_u32be(store_p);
-    hdr.items_offset = hdr.store_offset + 4;
+    if (size < 4 || store_offset > size - 4) return FALSE;
+    hdr->items_count = read_u32be(map + store_offset);
+    hdr->items = map + store_offset + 4;
+    if ((uint64_t)(end - hdr->items) < (uint64_t)hdr->items_count * 8) return FALSE;
+    hdr->items_data = hdr->items + (uint64_t)hdr->items_count * 8;
+    return TRUE;
+}
 
+/* Decompress one store item. NULL if it lies outside the file or is damaged. */
+static unsigned char *slob_read_item(const SlobHeader *hdr, uint32_t item, uint32_t *bins, size_t *len) {
+    uint64_t offset = read_u64be(hdr->items + (uint64_t)item * 8);
+    uint64_t avail = hdr->end - hdr->items_data;
+    if (offset > avail || avail - offset < 4) return NULL;
+    const unsigned char *p = hdr->items_data + offset;
+    avail -= offset;
+
+    *bins = read_u32be(p);
+    if (avail < 4 + (uint64_t)*bins + 4) return NULL; /* one content type id per bin */
+    p += 4 + (uint64_t)*bins;
+    avail -= 4 + (uint64_t)*bins + 4;
+    uint32_t comp_size = read_u32be(p);
+    if (comp_size > avail) return NULL;
+
+    unsigned char *data = slob_decompress(hdr->compression, p + 4, comp_size, len);
+    if (data && *len < (uint64_t)*bins * 4) g_clear_pointer(&data, g_free);
+    return data;
+}
+
+typedef struct {
+    uint32_t item;
+    uint16_t bin;
+    uint64_t h_off;
+    uint32_t h_len;
+} SlobRef;
+
+static int compare_slob_refs(const void *a, const void *b) {
+    const SlobRef *x = a, *y = b;
+    if (x->item != y->item) return x->item < y->item ? -1 : 1;
+    if (x->bin != y->bin) return x->bin < y->bin ? -1 : 1;
+    return x->h_off < y->h_off ? -1 : x->h_off > y->h_off;
+}
+
+static gboolean slob_build_cache(const char *path, const SlobHeader *hdr, guint64 file_size,
+                                 volatile gint *cancel_flag, gint expected) {
     char *cache_path = dict_cache_path_for(path);
-    if (!dict_cache_is_valid(cache_path, path)) {
-        if (!dict_cache_ensure_dir()) { g_free(cache_path); munmap(map, st_file.st_size); close(fd); g_free(title); return NULL; }
-        
-        /* Two-pass Cache building:
-           1. Map Refs to Item/Bin.
-           2. Decompress Items and write to cache, updating offsets.
-        */
-        if (!dict_cache_prepare_target_path(cache_path, (guint64) st_file.st_size)) {
-            munmap(map, st_file.st_size);
-            close(fd);
-            g_free(title);
-            g_free(cache_path);
-            return NULL;
+    DictCacheBuilder *builder = dict_cache_prepare_target_path(cache_path, file_size)
+        ? dict_cache_builder_new(cache_path, hdr->refs_count) : NULL;
+    g_free(cache_path);
+    if (!builder) return FALSE;
+
+    gboolean cancelled = FALSE;
+    SlobRef *refs = g_new(SlobRef, hdr->refs_count);
+    size_t n_refs = 0;
+    for (uint32_t i = 0; i < hdr->refs_count; i++) {
+        if (cancel_flag && g_atomic_int_get(cancel_flag) != expected) { cancelled = TRUE; break; }
+        if (i % 500 == 0) settings_scan_progress_notify(path, (int)((uint64_t)i * 20 / hdr->refs_count));
+
+        uint64_t offset = read_u64be(hdr->refs + (uint64_t)i * 8);
+        if (offset > (uint64_t)(hdr->end - hdr->refs_data)) continue;
+        const unsigned char *p = hdr->refs_data + offset;
+        char *key = read_slob_text(&p, hdr->end);
+        if (key && *key && hdr->end - p >= 4 + 2) {
+            SlobRef *ref = &refs[n_refs++];
+            ref->item = read_u32be(p);
+            ref->bin = read_u16be(p + 4);
+            ref->h_len = (uint32_t)strlen(key);
+            dict_cache_builder_add_headword(builder, key, ref->h_len, &ref->h_off);
         }
-
-        DictCacheBuilder *builder = dict_cache_builder_new(cache_path, hdr.refs_count);
-        if (!builder) {
-            munmap(map, st_file.st_size);
-            close(fd);
-            g_free(title);
-            g_free(cache_path);
-            return NULL;
-        }
-
-        typedef struct { uint32_t item_idx; uint16_t bin_idx; int64_t h_off; uint64_t h_len; } TempRef;
-        TempRef *temp_refs = g_malloc_n(hdr.refs_count, sizeof(TempRef));
-
-        uint64_t refs_block_end = hdr.refs_offset + (uint64_t)hdr.refs_count * 8;
-        for (uint32_t i = 0; i < hdr.refs_count; i++) {
-            if (cancel_flag && g_atomic_int_get(cancel_flag) != expected) {
-                dict_cache_builder_free(builder); g_free(temp_refs); unlink(cache_path); g_free(cache_path); munmap(map, st_file.st_size); close(fd); g_free(title); return NULL;
-            }
-            if (i % 500 == 0) {
-                settings_scan_progress_notify(path, (int)(i * 20 / hdr.refs_count)); /* 20% for ref scan */
-            }
-            uint64_t ref_ptr = read_u64be((unsigned char*)map + hdr.refs_offset + i * 8);
-            const unsigned char *re_p = (unsigned char*)map + refs_block_end + ref_ptr;
-            char *key = read_slob_text(&re_p, end);
-            if (!key) { temp_refs[i].h_len = 0; continue; }
-            uint64_t hw_off = 0;
-            dict_cache_builder_add_headword(builder, key, strlen(key), &hw_off);
-            temp_refs[i].h_off = hw_off;
-            temp_refs[i].h_len = strlen(key);
-            temp_refs[i].item_idx = read_u32be(re_p); re_p += 4;
-            temp_refs[i].bin_idx = read_u16be(re_p);
-            g_free(key);
-        }
-
-        /* Now decompress items and store in cache */
-        uint64_t *bin_cache_offsets = g_malloc0(sizeof(uint64_t) * hdr.refs_count);
-        uint32_t *bin_cache_lens = g_malloc0(sizeof(uint32_t) * hdr.refs_count);
-
-        /* Map item_idx -> list of refs using that item */
-        GList **item_to_refs = g_malloc0(sizeof(GList*) * hdr.items_count);
-        for (uint32_t i = 0; i < hdr.refs_count; i++) {
-            if (temp_refs[i].h_len > 0 && temp_refs[i].item_idx < hdr.items_count) {
-                item_to_refs[temp_refs[i].item_idx] = g_list_prepend(item_to_refs[temp_refs[i].item_idx], GUINT_TO_POINTER(i));
-            }
-        }
-
-        const unsigned char *items_offsets_p = (unsigned char*)map + hdr.items_offset;
-        for (uint32_t i = 0; i < hdr.items_count; i++) {
-            if (cancel_flag && g_atomic_int_get(cancel_flag) != expected) {
-                for (uint32_t c = i; c < hdr.items_count; c++) {
-                    if (item_to_refs[c]) g_list_free(item_to_refs[c]);
-                }
-                g_free(item_to_refs); g_free(bin_cache_offsets); g_free(bin_cache_lens); g_free(temp_refs);
-                dict_cache_builder_free(builder); unlink(cache_path); g_free(cache_path); munmap(map, st_file.st_size); close(fd); g_free(title); return NULL;
-            }
-            if (i % 100 == 0) {
-                settings_scan_progress_notify(path, 20 + (int)(i * 70 / hdr.items_count)); /* 70% for item decompression */
-            }
-            if (!item_to_refs[i]) continue;
-            uint64_t item_ptr = read_u64be(items_offsets_p + i * 8);
-            const unsigned char *it_p = (unsigned char*)map + hdr.items_offset + hdr.items_count * 8 + item_ptr;
-            
-            uint32_t bins_count = read_u32be(it_p); it_p += 4;
-            it_p += bins_count; // skip content_ids
-            uint32_t compressed_size = read_u32be(it_p); it_p += 4;
-            
-            size_t decomp_len = 0;
-            unsigned char *decomp = slob_decompress(hdr.compression, it_p, compressed_size, &decomp_len);
-            if (decomp) {
-                const unsigned char *tbl = decomp;
-                for (GList *l = item_to_refs[i]; l; l = l->next) {
-                    uint32_t ref_idx = GPOINTER_TO_UINT(l->data);
-                    uint16_t b_idx = temp_refs[ref_idx].bin_idx;
-                    if (b_idx < bins_count) {
-                        uint32_t b_off = read_u32be(tbl + b_idx * 4);
-                        const unsigned char *b_data_p = decomp + bins_count * 4 + b_off;
-                        uint32_t b_len = read_u32be(b_data_p);
-                        uint64_t def_off = 0;
-                        dict_cache_builder_add_definition(builder, (const char *)b_data_p + 4, b_len, &def_off);
-                        bin_cache_offsets[ref_idx] = def_off;
-                        bin_cache_lens[ref_idx] = b_len;
-                    }
-                }
-                g_free(decomp);
-            }
-            g_list_free(item_to_refs[i]);
-        }
-        g_free(item_to_refs);
-
-        TreeEntry *final_entries = g_malloc_n(hdr.refs_count, sizeof(TreeEntry));
-        size_t valid_cnt = 0;
-        for (uint32_t i = 0; i < hdr.refs_count; i++) {
-            if (bin_cache_lens[i] > 0) {
-                final_entries[valid_cnt].h_off = temp_refs[i].h_off;
-                final_entries[valid_cnt].h_len = temp_refs[i].h_len;
-                final_entries[valid_cnt].d_off = bin_cache_offsets[i];
-                final_entries[valid_cnt].d_len = bin_cache_lens[i];
-                valid_cnt++;
-            }
-        }
-        g_free(temp_refs); g_free(bin_cache_offsets); g_free(bin_cache_lens);
-
-        dict_cache_builder_flush(builder);
-        dict_cache_builder_finalize(builder, final_entries, valid_cnt);
-
-        /* Build SQLite headword index */
-        if (valid_cnt > 0) {
-            char *hw_path = dict_hw_index_path_for(path);
-            int hw_fd = open(cache_path, O_RDONLY);
-            if (hw_fd >= 0) {
-                struct stat hw_st;
-                if (fstat(hw_fd, &hw_st) == 0 && hw_st.st_size > 0) {
-                    const char *hw_map = mmap(NULL, (size_t)hw_st.st_size, PROT_READ, MAP_PRIVATE, hw_fd, 0);
-                    if (hw_map != MAP_FAILED) {
-                        DictHwBuilder *hw = dict_hw_builder_new(hw_path);
-                        if (hw) {
-                            for (size_t i = 0; i < valid_cnt; i++) {
-                                dict_hw_builder_add(hw,
-                                    hw_map + final_entries[i].h_off,
-                                    final_entries[i].h_len,
-                                    final_entries[i].d_off,
-                                    final_entries[i].d_len);
-                            }
-                            dict_hw_builder_set_metadata(hw, "source_path", path);
-                            if (title && *title) dict_hw_builder_set_metadata(hw, "dict_name", title);
-                            dict_hw_builder_finalize(hw);
-                            struct stat hw_src_st;
-                            if (stat(path, &hw_src_st) == 0) {
-                                struct utimbuf times = { .actime = hw_src_st.st_mtime, .modtime = hw_src_st.st_mtime };
-                                utime(hw_path, &times);
-                            }
-                        }
-                        munmap((void*)hw_map, (size_t)hw_st.st_size);
-                    }
-                }
-                close(hw_fd);
-            }
-            const char *hw_sources[] = { path };
-            dict_cache_sync_mtime(hw_path, hw_sources, 1);
-            g_free(hw_path);
-        }
-        dict_cache_builder_free(builder);
-        settings_scan_progress_notify(path, 95);
-        dict_cache_sync_mtime(cache_path, &path, 1);
-        g_free(final_entries);
+        g_free(key);
     }
-    
-    munmap(map, st_file.st_size); close(fd);
 
-    char *hw_path = dict_hw_index_path_for(path);
+    /* Visit each item once, and store a text shared by several headwords once. */
+    qsort(refs, n_refs, sizeof(SlobRef), compare_slob_refs);
+    TreeEntry *entries = g_new(TreeEntry, n_refs);
+    size_t n_entries = 0;
+    unsigned char *item = NULL;
+    uint32_t bins = 0;
+    size_t item_len = 0;
+    uint64_t def_off = 0;
+    uint32_t def_len = 0;
+    for (size_t i = 0; i < n_refs && !cancelled; i++) {
+        gboolean new_item = i == 0 || refs[i].item != refs[i - 1].item;
+        if (new_item) {
+            if (cancel_flag && g_atomic_int_get(cancel_flag) != expected) { cancelled = TRUE; break; }
+            settings_scan_progress_notify(path, 20 + (int)((uint64_t)i * 70 / n_refs));
+            g_clear_pointer(&item, g_free);
+            if (refs[i].item < hdr->items_count) item = slob_read_item(hdr, refs[i].item, &bins, &item_len);
+        }
+        if (new_item || refs[i].bin != refs[i - 1].bin) {
+            def_len = 0;
+            if (item && refs[i].bin < bins) {
+                uint64_t start = (uint64_t)bins * 4 + read_u32be(item + (size_t)refs[i].bin * 4);
+                if (start + 4 <= item_len) {
+                    uint32_t len = read_u32be(item + start);
+                    if (len <= item_len - start - 4) {
+                        def_len = len;
+                        dict_cache_builder_add_definition(builder, (const char *)item + start + 4, len, &def_off);
+                    }
+                }
+            }
+        }
+        if (def_len == 0) continue;
+        entries[n_entries].h_off = refs[i].h_off;
+        entries[n_entries].h_len = refs[i].h_len;
+        entries[n_entries].d_off = def_off;
+        entries[n_entries].d_len = def_len;
+        n_entries++;
+    }
+    g_free(item);
+    g_free(refs);
 
-    int cache_fd = open(cache_path, O_RDONLY);
-    if (cache_fd < 0) { g_free(hw_path); g_free(cache_path); g_free(title); return NULL; }
-    struct stat st_cache;
-    if (fstat(cache_fd, &st_cache) < 0) { close(cache_fd); g_free(hw_path); g_free(cache_path); g_free(title); return NULL; }
-    void *cache_map = mmap(NULL, st_cache.st_size, PROT_READ, MAP_PRIVATE, cache_fd, 0);
-    if (cache_map == MAP_FAILED) { close(cache_fd); g_free(hw_path); g_free(cache_path); g_free(title); return NULL; }
+    gboolean ok = !cancelled && n_entries > 0;
+    if (ok) dict_cache_builder_finalize(builder, entries, n_entries);
+    dict_cache_builder_free(builder);
+    if (ok) ok = dict_hw_index_build_from_cache(path, entries, n_entries, hdr->title);
+    g_free(entries);
+    return ok;
+}
 
-    DictMmap *dm = g_new0(DictMmap, 1);
-    dm->fd = cache_fd;
-    close(dm->fd);
-    dm->fd = -1;
-    dm->data = (const char*)cache_map;
-    dm->size = st_cache.st_size;
-    dm->name = title ? title : NULL;
+DictMmap* parse_slob_file(const char *path, volatile gint *cancel_flag, gint expected) {
+    DictMmap *dm = dict_mmap_open_cached(path);
+    if (!dm) {
+        GMappedFile *file = g_mapped_file_new(path, FALSE, NULL);
+        if (!file) return NULL;
+        SlobHeader hdr = { 0 };
+        size_t size = g_mapped_file_get_length(file);
+        gboolean ok = slob_read_header((const unsigned char *)g_mapped_file_get_contents(file), size, &hdr) &&
+                      dict_cache_ensure_dir() &&
+                      slob_build_cache(path, &hdr, size, cancel_flag, expected);
+        g_free(hdr.title);
+        g_mapped_file_unref(file);
+        if (ok) dm = dict_mmap_open_cached(path);
+        if (!dm) return NULL;
+    }
+
     dm->source_dir = g_path_get_dirname(path);
-    dm->index = flat_index_open(hw_path);
-    g_free(hw_path);
-    if (dm->index) {
-        const char *m_name = flat_index_get_metadata(dm->index, "dict_name");
-        if (m_name && (!dm->name || !*dm->name)) {
-            g_free(dm->name);
-            dm->name = g_strdup(m_name);
-        }
-    }
     if (!dm->name) dm->name = g_path_get_basename(path);
-    if (dict_cache_is_compressed(dm->data, dm->size)) {
-        dm->is_compressed = TRUE;
-        dm->chunk_reader = dict_chunk_reader_new(dm->data, dm->size, (const DictCacheHeader*)dm->data);
-    }
 
-    char *res_dir = g_build_filename(g_get_user_cache_dir(), "diction", "slob_res", dm->name, NULL);
+    char *res_dir = dict_cache_resource_dir_for(path);
     SlobResourceBackend *backend = g_new0(SlobResourceBackend, 1);
     backend->dm = dm;
     dm->resource_reader = resource_reader_new(res_dir, backend, slob_res_get, slob_res_has, slob_res_close);
     g_free(res_dir);
 
     settings_scan_progress_notify(path, 100);
-    g_free(cache_path);
     return dm;
 }

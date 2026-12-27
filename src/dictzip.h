@@ -17,3 +17,6 @@ void dictzip_close(DictZip *dz);
 
 /* Get total uncompressed size. */
 uint64_t dictzip_get_uncompressed_size(DictZip *dz);
+
+/* Upper bound of the uncompressed size: every block but the last is full. */
+uint64_t dictzip_get_capacity(DictZip *dz);

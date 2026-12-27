@@ -39,6 +39,11 @@
 // Cache directory helpers
 
 
+static gboolean dsl_path_has_suffix(const char *path, const char *suffix) {
+    size_t len = strlen(path), suffix_len = strlen(suffix);
+    return len >= suffix_len && g_ascii_strcasecmp(path + len - suffix_len, suffix) == 0;
+}
+
 static char *dsl_find_local_resource_dir(const char *path) {
     char *candidate = g_strconcat(path, ".files", NULL);
     if (g_file_test(candidate, G_FILE_TEST_IS_DIR)) {
@@ -46,7 +51,7 @@ static char *dsl_find_local_resource_dir(const char *path) {
     }
     g_free(candidate);
 
-    if (g_str_has_suffix(path, ".dz")) {
+    if (dsl_path_has_suffix(path, ".dz")) {
         char *without_dz = g_strndup(path, strlen(path) - 3);
         candidate = g_strconcat(without_dz, ".files", NULL);
         g_free(without_dz);
@@ -54,7 +59,7 @@ static char *dsl_find_local_resource_dir(const char *path) {
             return candidate;
         }
         g_free(candidate);
-    } else if (g_str_has_suffix(path, ".dsl")) {
+    } else if (dsl_path_has_suffix(path, ".dsl")) {
         candidate = g_strconcat(path, ".dz.files", NULL);
         if (g_file_test(candidate, G_FILE_TEST_IS_DIR)) {
             return candidate;
@@ -72,7 +77,7 @@ static char *dsl_find_resource_zip(const char *path) {
     }
     g_free(candidate);
 
-    if (g_str_has_suffix(path, ".dz")) {
+    if (dsl_path_has_suffix(path, ".dz")) {
         char *without_dz = g_strndup(path, strlen(path) - 3);
         candidate = g_strconcat(without_dz, ".files.zip", NULL);
         g_free(without_dz);
@@ -80,7 +85,7 @@ static char *dsl_find_resource_zip(const char *path) {
             return candidate;
         }
         g_free(candidate);
-    } else if (g_str_has_suffix(path, ".dsl")) {
+    } else if (dsl_path_has_suffix(path, ".dsl")) {
         candidate = g_strconcat(path, ".dz.files.zip", NULL);
         if (g_file_test(candidate, G_FILE_TEST_EXISTS)) {
             return candidate;
@@ -102,10 +107,7 @@ char *dsl_prepare_resource_dir(const char *path, ResourceReader **out_reader) {
         return NULL;
     }
 
-    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, path, -1);
-    const char *base = dict_cache_base_dir();
-    char *resource_dir = g_build_filename(base, "diction", "resources", hash, NULL);
-    g_free(hash);
+    char *resource_dir = dict_cache_resource_dir_for(path);
     if (g_mkdir_with_parents(resource_dir, 0755) != 0) {
         g_free(resource_dir);
         g_free(zip_path);
@@ -288,8 +290,11 @@ DictMmap* dict_mmap_open(const char *path, volatile gint *cancel_flag, gint expe
         printf("[DSL] Building SQLite headword index for %s\n", path);
         if (!build_dsl_index_only_cache(path, cancel_flag, expected)) {
             fprintf(stderr, "[DSL] Failed to build headword index for %s\n", path);
-            const char *sources[] = { path };
-            dict_cache_mark_failure(hw_path, sources, 1);
+            /* A cancelled scan says nothing about the file. */
+            if (!cancel_flag || g_atomic_int_get(cancel_flag) == expected) {
+                const char *sources[] = { path };
+                dict_cache_mark_failure(hw_path, sources, 1);
+            }
             g_free(hw_path);
             g_free(dict->source_dir);
             resource_reader_close(dict->resource_reader);
@@ -333,9 +338,11 @@ DictMmap* dict_mmap_open(const char *path, volatile gint *cancel_flag, gint expe
     if (!dict->name) {
         char *name = NULL, *src_lang = NULL, *tgt_lang = NULL;
         dsl_parse_header_internal(path, &name, &src_lang, &tgt_lang);
-        if (name) dict->name = name;
-        if (src_lang) dict->source_lang = src_lang;
-        if (tgt_lang) dict->target_lang = tgt_lang;
+        dict->name = name;
+        if (!dict->source_lang) dict->source_lang = g_steal_pointer(&src_lang);
+        if (!dict->target_lang) dict->target_lang = g_steal_pointer(&tgt_lang);
+        g_free(src_lang);
+        g_free(tgt_lang);
     }
 
     /* If we still don't have an encoding, try to get it from DB (redundant if m_enc exists) */
@@ -355,7 +362,7 @@ DictMmap* dict_mmap_open(const char *path, volatile gint *cancel_flag, gint expe
     }
 
     /* Set up source access for definitions */
-    if (g_str_has_suffix(path, ".dz")) {
+    if (dsl_path_has_suffix(path, ".dz")) {
         dict->source_dz = dictzip_open(path);
     } else {
         dict_mmap_map_source(dict, path);

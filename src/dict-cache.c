@@ -1,4 +1,5 @@
 #include "dict-cache.h"
+#include "flat-index.h"
 #include <stdio.h>
 #include <glib/gstdio.h>
 #include <sys/stat.h>
@@ -7,10 +8,15 @@
 #include <unistd.h>
 #include <string.h>
 #include <errno.h>
+#include <time.h>
+#include <zlib.h>
 
 #define DICT_CACHE_WRITE_HEADROOM_MIN_BYTES (8ULL * 1024ULL * 1024ULL)
 #define DICT_CACHE_WRITE_HEADROOM_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
 #define DICT_CACHE_FAILURE_SUFFIX ".fail"
+#define DICT_CACHE_PLAIN_SUFFIX ".plain"
+#define DICT_CACHE_TEMP_INFIX ".tmp-"
+#define DICT_CACHE_STALE_TEMP_SECONDS (24 * 60 * 60)
 
 const char* dict_cache_base_dir(void) {
     static const char *cache_dir = NULL;
@@ -23,62 +29,80 @@ char* dict_cache_dir_path(void) {
     return g_build_filename(base, "diction", "dicts", NULL);
 }
 
-static char* canonicalize_and_strip_path(const char *path) {
-    if (!path) return g_strdup("");
-    
-    char *expanded = NULL;
-    if (path[0] == '~') {
-        char *expanded_tilde = g_build_filename(g_get_home_dir(), path + 1, NULL);
-        expanded = g_canonicalize_filename(expanded_tilde, NULL);
-        g_free(expanded_tilde);
+char* dict_cache_key_for(const char *original_path) {
+    char *canonical = NULL;
+    if (original_path && original_path[0] == '~') {
+        char *expanded = g_build_filename(g_get_home_dir(), original_path + 1, NULL);
+        canonical = g_canonicalize_filename(expanded, NULL);
+        g_free(expanded);
     } else {
-        expanded = g_canonicalize_filename(path, NULL);
+        canonical = g_canonicalize_filename(original_path ? original_path : "", NULL);
     }
-    
-    if (!expanded) return g_strdup("");
-    
-    char *p = expanded;
-    size_t len = strlen(p);
-    
-    /* Strip compressed/double extensions first */
-    if (len > 7 && g_ascii_strcasecmp(p + len - 7, ".dsl.dz") == 0) {
-        p[len - 7] = '\0';
-    } else if (len > 8 && g_ascii_strcasecmp(p + len - 8, ".dict.dz") == 0) {
-        p[len - 8] = '\0';
-    } else if (len > 8 && g_ascii_strcasecmp(p + len - 8, ".xdxf.dz") == 0) {
-        p[len - 8] = '\0';
-    } else if (len > 8 && g_ascii_strcasecmp(p + len - 8, ".idx.gz") == 0) {
-        p[len - 8] = '\0';
-    }
-    
-    /* Strip single extensions */
-    len = strlen(p);
-    if (len > 6 && g_ascii_strcasecmp(p + len - 6, ".index") == 0) {
-        p[len - 6] = '\0';
-    } else if (len > 5 && g_ascii_strcasecmp(p + len - 5, ".xdxf") == 0) {
-        p[len - 5] = '\0';
-    } else if (len > 5 && g_ascii_strcasecmp(p + len - 5, ".slob") == 0) {
-        p[len - 5] = '\0';
-    } else if (len > 4 && (g_ascii_strcasecmp(p + len - 4, ".dsl") == 0 ||
-                           g_ascii_strcasecmp(p + len - 4, ".mdx") == 0 ||
-                           g_ascii_strcasecmp(p + len - 4, ".ifo") == 0 ||
-                           g_ascii_strcasecmp(p + len - 4, ".idx") == 0 ||
-                           g_ascii_strcasecmp(p + len - 4, ".bgl") == 0 ||
-                           g_ascii_strcasecmp(p + len - 4, ".dct") == 0)) {
-        p[len - 4] = '\0';
-    }
-    
-    return p;
+
+    char *versioned = g_strdup_printf("v%d:%s", DICT_CACHE_LAYOUT_VERSION, canonical);
+    char *key = g_compute_checksum_for_string(G_CHECKSUM_SHA1, versioned, -1);
+    g_free(versioned);
+    g_free(canonical);
+    return key;
 }
 
 char* dict_cache_path_for(const char *original_path) {
-    char *canon_strip = canonicalize_and_strip_path(original_path);
-    char *hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, canon_strip, -1);
-    g_free(canon_strip);
-    const char *base = dict_cache_base_dir();
-    char *path = g_build_filename(base, "diction", "dicts", hash, NULL);
-    g_free(hash);
+    char *key = dict_cache_key_for(original_path);
+    char *path = g_build_filename(dict_cache_base_dir(), "diction", "dicts", key, NULL);
+    g_free(key);
     return path;
+}
+
+char* dict_cache_resource_dir_for(const char *original_path) {
+    /* Not versioned: extracted files don't depend on the index layout. */
+    char *key = g_compute_checksum_for_string(G_CHECKSUM_SHA1, original_path, -1);
+    char *path = g_build_filename(dict_cache_base_dir(), "diction", "resources", key, NULL);
+    g_free(key);
+    return path;
+}
+
+char* dict_cache_temp_path_for(const char *target_path) {
+    static gint counter = 0;
+    return g_strdup_printf("%s%s%d-%d", target_path, DICT_CACHE_TEMP_INFIX,
+                           (int)getpid(), g_atomic_int_add(&counter, 1));
+}
+
+char* dict_cache_plain_copy(const char *gz_path) {
+    char *cache_path = dict_cache_path_for(gz_path);
+    char *plain_path = g_strconcat(cache_path, DICT_CACHE_PLAIN_SUFFIX, NULL);
+    g_free(cache_path);
+    if (dict_cache_is_valid(plain_path, gz_path)) return plain_path;
+
+    char *tmp_path = dict_cache_temp_path_for(plain_path);
+    gboolean ok = FALSE;
+    struct stat st;
+    gzFile gz = gzopen(gz_path, "rb");
+    if (gz && stat(gz_path, &st) == 0 &&
+        dict_cache_prepare_target_path(tmp_path, (guint64)st.st_size * 4)) {
+        FILE *out = fopen(tmp_path, "wb");
+        if (out) {
+            char buf[65536];
+            int n;
+            ok = TRUE;
+            while ((n = gzread(gz, buf, sizeof(buf))) > 0) {
+                if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) { ok = FALSE; break; }
+            }
+            if (n < 0) ok = FALSE;
+            if (fclose(out) != 0) ok = FALSE;
+        }
+    }
+    if (gz) gzclose(gz);
+
+    if (ok) {
+        dict_cache_sync_mtime(tmp_path, &gz_path, 1);
+        ok = g_rename(tmp_path, plain_path) == 0;
+    }
+    if (!ok) {
+        g_unlink(tmp_path);
+        g_clear_pointer(&plain_path, g_free);
+    }
+    g_free(tmp_path);
+    return plain_path;
 }
 
 gboolean dict_cache_is_valid(const char *cache_path, const char *original_path) {
@@ -96,6 +120,16 @@ gboolean dict_cache_is_valid(const char *cache_path, const char *original_path) 
     } else {
         fprintf(stderr, "[CACHE] HIT: %s\n", original_path);
     }
+    return valid;
+}
+
+gboolean dict_cache_pair_is_valid(const char *original_path) {
+    char *cache_path = dict_cache_path_for(original_path);
+    char *hw_path = dict_hw_index_path_for(original_path);
+    gboolean valid = dict_cache_is_valid(cache_path, original_path) &&
+                     dict_cache_is_valid(hw_path, original_path);
+    g_free(cache_path);
+    g_free(hw_path);
     return valid;
 }
 
@@ -234,171 +268,88 @@ static gboolean dict_cache_name_has_hex_prefix(const char *name) {
     }
 
     for (int j = 0; j < 40; j++) {
-        char c = name[j];
-        if (!g_ascii_isxdigit(c)) {
+        if (!g_ascii_isxdigit(name[j])) {
             return FALSE;
         }
     }
     return TRUE;
 }
 
-static gboolean dict_cache_name_is_managed_dict_file(const char *name) {
-    if (!dict_cache_name_has_hex_prefix(name)) {
-        return FALSE;
+/* Remove a directory of extracted files. Symbolic links are not followed. */
+static void dict_cache_remove_tree(const char *path) {
+    GStatBuf st;
+    if (g_lstat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        GDir *dir = g_dir_open(path, 0, NULL);
+        const char *name;
+        while (dir && (name = g_dir_read_name(dir)) != NULL) {
+            char *child = g_build_filename(path, name, NULL);
+            dict_cache_remove_tree(child);
+            g_free(child);
+        }
+        if (dir) g_dir_close(dir);
     }
-    return name[40] == '\0' || strcmp(name + 40, DICT_CACHE_FAILURE_SUFFIX) == 0;
+    g_remove(path);
+}
+
+/* Every file below is named <sha1><suffix>. Remove the ones whose key belongs to
+ * no active dictionary, plus temporary files left behind by an interrupted
+ * build. Recent temporary files may belong to a build in another process. */
+static void dict_cache_collect_dir(const char *subdir, GHashTable *active_keys) {
+    char *dir_path = g_build_filename(dict_cache_base_dir(), "diction", subdir, NULL);
+    GDir *dir = g_dir_open(dir_path, 0, NULL);
+    if (!dir) {
+        g_free(dir_path);
+        return;
+    }
+
+    const char *name = NULL;
+    guint64 freed_bytes = 0;
+    guint64 deleted_count = 0;
+    while ((name = g_dir_read_name(dir)) != NULL) {
+        if (!dict_cache_name_has_hex_prefix(name)) continue;
+
+        char *file_path = g_build_filename(dir_path, name, NULL);
+        char key[41];
+        memcpy(key, name, 40);
+        key[40] = '\0';
+
+        struct stat st;
+        if (stat(file_path, &st) == 0 && S_ISREG(st.st_mode)) {
+            gboolean remove_it = !g_hash_table_contains(active_keys, key);
+            if (strstr(name + 40, DICT_CACHE_TEMP_INFIX)) {
+                remove_it = st.st_mtime < time(NULL) - DICT_CACHE_STALE_TEMP_SECONDS;
+            }
+            if (remove_it && g_unlink(file_path) == 0) {
+                freed_bytes += (guint64)st.st_size;
+                deleted_count++;
+            }
+        } else if (strcmp(name + 40, ".res") == 0 && !g_hash_table_contains(active_keys, key)) {
+            dict_cache_remove_tree(file_path); /* XML and images extracted from an XDXF archive */
+        }
+        g_free(file_path);
+    }
+    g_dir_close(dir);
+    g_free(dir_path);
+
+    if (deleted_count > 0) {
+        fprintf(stderr, "[CACHE GC] Cleaned up %" G_GUINT64_FORMAT " orphaned %s files, freeing %" G_GUINT64_FORMAT " bytes.\n",
+                deleted_count, subdir, freed_bytes);
+    }
 }
 
 void dict_cache_garbage_collect(const GPtrArray *active_paths) {
     if (!active_paths) return;
 
-    /* Build a set of all active cache hashes.  Dictionary cache files use the
-     * same canonicalized/extension-stripped key as dict_cache_path_for(), while
-     * FTS databases are keyed by the raw dictionary path.  Keep both so cleanup
-     * never removes a freshly built cache for an active dictionary. */
-    GHashTable *active_hashes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    GHashTable *active_keys = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     for (guint i = 0; i < active_paths->len; i++) {
         const char *path = g_ptr_array_index(active_paths, i);
-        if (path) {
-            char *canon_strip = canonicalize_and_strip_path(path);
-            char *cache_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, canon_strip, -1);
-            char *fts_hash = g_compute_checksum_for_string(G_CHECKSUM_SHA1, path, -1);
-
-            g_hash_table_add(active_hashes, cache_hash);
-            g_hash_table_add(active_hashes, fts_hash);
-            g_free(canon_strip);
-        }
+        if (path) g_hash_table_add(active_keys, dict_cache_key_for(path));
     }
 
-    /* 1. Clean dict cache directory */
-    char *dir_path = dict_cache_dir_path();
-    GDir *dir = g_dir_open(dir_path, 0, NULL);
-    if (dir) {
-        const char *name = NULL;
-        guint64 freed_bytes = 0;
-        guint64 deleted_count = 0;
-        
-        while ((name = g_dir_read_name(dir)) != NULL) {
-            /* We only manage cache files that are SHA1 hashes, plus matching
-             * tiny failure markers named <sha1>.fail. */
-            if (dict_cache_name_is_managed_dict_file(name)) {
-                char hash_prefix[41];
-                strncpy(hash_prefix, name, 40);
-                hash_prefix[40] = '\0';
+    dict_cache_collect_dir("dicts", active_keys);
+    dict_cache_collect_dir("fts", active_keys);
+    dict_cache_collect_dir("hw", active_keys);
 
-                if (!g_hash_table_contains(active_hashes, hash_prefix)) {
-                    char *file_path = g_build_filename(dir_path, name, NULL);
-                    struct stat st;
-                    if (stat(file_path, &st) == 0) {
-                        freed_bytes += (guint64)st.st_size;
-                    }
-                    if (g_unlink(file_path) == 0) {
-                        deleted_count++;
-                    }
-                    g_free(file_path);
-                }
-            }
-        }
-        g_dir_close(dir);
-        if (deleted_count > 0) {
-            fprintf(stderr, "[CACHE GC] Cleaned up %" G_GUINT64_FORMAT " orphaned dictionary cache files, freeing %" G_GUINT64_FORMAT " bytes.\n",
-                    deleted_count, freed_bytes);
-        }
-    }
-    g_free(dir_path);
-
-    /* 2. Clean fts database directory */
-    const char *base = dict_cache_base_dir();
-    char *fts_dir = g_build_filename(base, "diction", "fts", NULL);
-    GDir *fdir = g_dir_open(fts_dir, 0, NULL);
-    if (fdir) {
-        const char *name = NULL;
-        guint64 freed_bytes = 0;
-        guint64 deleted_count = 0;
-
-        while ((name = g_dir_read_name(fdir)) != NULL) {
-            /* We clean files starting with a 40-character SHA1 hash */
-            if (strlen(name) >= 40) {
-                gboolean is_hex = TRUE;
-                for (int j = 0; j < 40; j++) {
-                    char c = name[j];
-                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
-                        is_hex = FALSE;
-                        break;
-                    }
-                }
-                if (is_hex) {
-                    /* Get the 40-char hash prefix */
-                    char hash_prefix[41];
-                    strncpy(hash_prefix, name, 40);
-                    hash_prefix[40] = '\0';
-
-                    if (!g_hash_table_contains(active_hashes, hash_prefix)) {
-                        char *file_path = g_build_filename(fts_dir, name, NULL);
-                        struct stat st;
-                        if (stat(file_path, &st) == 0) {
-                            freed_bytes += (guint64)st.st_size;
-                        }
-                        if (g_unlink(file_path) == 0) {
-                            deleted_count++;
-                        }
-                        g_free(file_path);
-                    }
-                }
-            }
-        }
-        g_dir_close(fdir);
-        if (deleted_count > 0) {
-            fprintf(stderr, "[CACHE GC] Cleaned up %" G_GUINT64_FORMAT " orphaned FTS SQLite database files, freeing %" G_GUINT64_FORMAT " bytes.\n",
-                    deleted_count, freed_bytes);
-        }
-    }
-    g_free(fts_dir);
-
-    /* 3. Clean hw database directory */
-    char *hw_dir = g_build_filename(base, "diction", "hw", NULL);
-    GDir *hdir = g_dir_open(hw_dir, 0, NULL);
-    if (hdir) {
-        const char *name = NULL;
-        guint64 freed_bytes = 0;
-        guint64 deleted_count = 0;
-
-        while ((name = g_dir_read_name(hdir)) != NULL) {
-            if (strlen(name) >= 40) {
-                gboolean is_hex = TRUE;
-                for (int j = 0; j < 40; j++) {
-                    char c = name[j];
-                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
-                        is_hex = FALSE;
-                        break;
-                    }
-                }
-                if (is_hex) {
-                    char hash_prefix[41];
-                    strncpy(hash_prefix, name, 40);
-                    hash_prefix[40] = '\0';
-
-                    if (!g_hash_table_contains(active_hashes, hash_prefix)) {
-                        char *file_path = g_build_filename(hw_dir, name, NULL);
-                        struct stat st;
-                        if (stat(file_path, &st) == 0) {
-                            freed_bytes += (guint64)st.st_size;
-                        }
-                        if (g_unlink(file_path) == 0) {
-                            deleted_count++;
-                        }
-                        g_free(file_path);
-                    }
-                }
-            }
-        }
-        g_dir_close(hdir);
-        if (deleted_count > 0) {
-            fprintf(stderr, "[CACHE GC] Cleaned up %" G_GUINT64_FORMAT " orphaned HW flat-index files, freeing %" G_GUINT64_FORMAT " bytes.\n",
-                    deleted_count, freed_bytes);
-        }
-    }
-    g_free(hw_dir);
-    
-    g_hash_table_unref(active_hashes);
+    g_hash_table_unref(active_keys);
 }

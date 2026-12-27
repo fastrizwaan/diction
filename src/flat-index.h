@@ -8,9 +8,9 @@
 /* FlatTreeEntry: h_off/h_len reference into FlatIndex.headword_buf (in-memory).
  * d_off/d_len reference into the definition source (cache or source file). */
 typedef struct {
-    uint32_t h_off;
+    uint64_t h_off;
     uint32_t h_len;
-    uint32_t d_off;
+    uint64_t d_off;
     uint32_t d_len;
 } FlatTreeEntry;
 
@@ -61,7 +61,12 @@ void flat_index_close(FlatIndex *idx);
 size_t flat_index_search(const FlatIndex *idx, const char *query);
 size_t flat_index_search_fast(const FlatIndex *idx, const char *query);
 
-/* Prefix search. Returns first matching position or (size_t)-1. */
+/* TRUE if the headword's sort key starts with the prefix's. Entries are ordered
+ * by that key, so a walk from a prefix hit may stop once this is FALSE. */
+bool flat_index_key_has_prefix(const char *raw, size_t raw_len, const char *prefix);
+
+/* Prefix search. Returns the first position sorted at or after the prefix, or
+ * (size_t)-1. Check the entry with flat_index_key_has_prefix(). */
 size_t flat_index_search_prefix(const FlatIndex *idx, const char *prefix);
 size_t flat_index_search_prefix_fast(const FlatIndex *idx, const char *prefix);
 

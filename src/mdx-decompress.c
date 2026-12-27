@@ -12,7 +12,7 @@ static uint32_t ru32be(const unsigned char *p) {
 static unsigned char *zlib_inflate(const unsigned char *src, size_t src_len,
                                     size_t hint, size_t *out_len) {
     size_t cap = hint ? hint : src_len * 4;
-    unsigned char *dst = g_malloc(cap);
+    unsigned char *dst = g_try_malloc(cap);
     if (!dst) return NULL;
 
     z_stream zs = {0};
@@ -43,7 +43,7 @@ static unsigned char *lzo_inflate(const unsigned char *src, size_t src_len,
     if (cap == 0) cap = 4096;
 
     for (int attempt = 0; attempt < 8; attempt++) {
-        unsigned char *dst = g_malloc(cap);
+        unsigned char *dst = g_try_malloc(cap);
         if (!dst) return NULL;
 
         lzo_uint actual = (lzo_uint)cap;
@@ -70,7 +70,7 @@ unsigned char *mdx_block_decompress(const unsigned char *block,
     size_t payload_len = comp_size - 8;
 
     if (type == 0x00000000) {
-        unsigned char *c = g_malloc(payload_len);
+        unsigned char *c = g_try_malloc(payload_len);
         if (!c) return NULL;
         memcpy(c, payload, payload_len);
         *out_len = payload_len;

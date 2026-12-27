@@ -1,6 +1,8 @@
 #include "dict-dsl-scanner.h"
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <glib.h>
 
 static size_t dsl_convert_utf16le_to_utf8(const unsigned char *in_buf, size_t in_len, unsigned char *out_buf, size_t out_max) {
     size_t in = 0, out = 0;
@@ -62,6 +64,17 @@ static size_t dsl_convert_utf16be_to_utf8(const unsigned char *in_buf, size_t in
         }
     }
     return out;
+}
+
+char *dsl_utf16_to_utf8(const char *data, size_t len, int big_endian, size_t *out_len) {
+    size_t cap = len / 2 * 3 + 5;
+    unsigned char *out = g_malloc(cap);
+    size_t n = big_endian
+        ? dsl_convert_utf16be_to_utf8((const unsigned char *)data, len, out, cap - 1)
+        : dsl_convert_utf16le_to_utf8((const unsigned char *)data, len, out, cap - 1);
+    out[n] = '\0';
+    if (out_len) *out_len = n;
+    return (char *)out;
 }
 
 DslScanner* dsl_scanner_open(const char *path) {

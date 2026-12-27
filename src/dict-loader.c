@@ -18,10 +18,17 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include "dictzip.h"
+#include "dict-dsl-scanner.h"
 #include <errno.h>
 volatile gboolean g_emfile_hit = FALSE;
 
 extern GMutex dict_loader_mutex;
+
+static int ends_with_ci(const char *s, const char *suffix) {
+    size_t sl = strlen(s), xl = strlen(suffix);
+    if (sl < xl) return 0;
+    return strcasecmp(s + sl - xl, suffix) == 0;
+}
 
 void dict_mmap_ensure_source(DictMmap *dict) {
     if (!dict || !dict->index) return;
@@ -39,11 +46,13 @@ void dict_mmap_ensure_source(DictMmap *dict) {
         return;
     }
 
-    if (g_str_has_suffix(path, ".dz")) {
-        dict->source_dz = dictzip_open(path);
-    } else if (g_str_has_suffix(path, ".dsl") || g_str_has_suffix(path, ".dict") || g_str_has_suffix(path, ".xdxf")) {
-        dict_mmap_map_source(dict, path);
-    } else if (g_str_has_suffix(path, ".mdx")) {
+    if (dict->is_xdxf) {
+        /* Archives are indexed from the XML extracted next to the index. */
+        const char *xml_path = flat_index_get_metadata(dict->index, "xml_path");
+        dict_mmap_open_source(dict, xml_path ? xml_path : path);
+    } else if (ends_with_ci(path, ".dsl") || ends_with_ci(path, ".dsl.dz")) {
+        dict_mmap_open_source(dict, path);
+    } else if (ends_with_ci(path, ".mdx")) {
         mdx_ensure_context(dict);
     }
     g_mutex_unlock(&dict_loader_mutex);
@@ -65,9 +74,9 @@ void dict_mmap_ensure_resources(DictMmap *dict) {
         return;
     }
     
-    if (g_str_has_suffix(path, ".dsl") || g_str_has_suffix(path, ".dz")) {
+    if (ends_with_ci(path, ".dsl") || ends_with_ci(path, ".dsl.dz")) {
         dict->resource_dir = dsl_prepare_resource_dir(path, &dict->resource_reader);
-    } else if (g_str_has_suffix(path, ".mdx")) {
+    } else if (ends_with_ci(path, ".mdx")) {
         mdx_ensure_resources(dict);
     }
     g_mutex_unlock(&dict_loader_mutex);
@@ -101,21 +110,11 @@ static const char* dict_get_definition_raw(DictMmap *dict, const FlatTreeEntry *
             return transcoded;
         }
 
-        /* Handle non-UTF8 encodings (mainly for DSL) */
-        if (dict->source_encoding != 0 && dict->source_encoding != 65001) {
-            const char *from = "UTF-16LE";
-            if (dict->source_encoding == 1) from = "UTF-16LE";
-            else if (dict->source_encoding == 2) from = "UTF-16BE";
-            else if (dict->source_encoding == 1251) from = "WINDOWS-1251";
-            else if (dict->source_encoding == 1252) from = "WINDOWS-1252";
-            
-            GError *err = NULL;
-            char *utf8 = g_convert(dict->source_mmap + entry->d_off, (gssize)entry->d_len, "UTF-8", from, NULL, out_len, &err);
-            if (!err) {
-                if (out_to_free) *out_to_free = utf8;
-                return utf8;
-            }
-            g_clear_error(&err);
+        if (dict->source_encoding == 1 || dict->source_encoding == 2) {
+            char *utf8 = dsl_utf16_to_utf8(dict->source_mmap + entry->d_off, entry->d_len,
+                                           dict->source_encoding == 2, out_len);
+            if (out_to_free) *out_to_free = utf8;
+            return utf8;
         }
         return dict->source_mmap + entry->d_off;
     }
@@ -134,22 +133,12 @@ static const char* dict_get_definition_raw(DictMmap *dict, const FlatTreeEntry *
             return transcoded;
         }
 
-        if (dict->source_encoding != 0 && dict->source_encoding != 65001) {
-            const char *from = "UTF-16LE";
-            if (dict->source_encoding == 1) from = "UTF-16LE";
-            else if (dict->source_encoding == 2) from = "UTF-16BE";
-            else if (dict->source_encoding == 1251) from = "WINDOWS-1251";
-            else if (dict->source_encoding == 1252) from = "WINDOWS-1252";
-
-            GError *err = NULL;
-            char *utf8 = g_convert((const char*)raw, (gssize)raw_len, "UTF-8", from, NULL, out_len, &err);
+        if (dict->source_encoding == 1 || dict->source_encoding == 2) {
+            char *utf8 = dsl_utf16_to_utf8((const char*)raw, raw_len,
+                                           dict->source_encoding == 2, out_len);
             g_free(raw);
-            if (!err) {
-                if (out_to_free) *out_to_free = utf8;
-                return utf8;
-            }
-            g_clear_error(&err);
-            return NULL;
+            if (out_to_free) *out_to_free = utf8;
+            return utf8;
         }
 
         if (out_len) *out_len = raw_len;
@@ -237,12 +226,6 @@ size_t dict_search_fts(DictMmap *dict, const char *dict_path,
 
 
 /* ── helpers ─────────────────────────────────────────────── */
-
-static int ends_with_ci(const char *s, const char *suffix) {
-    size_t sl = strlen(s), xl = strlen(suffix);
-    if (sl < xl) return 0;
-    return strcasecmp(s + sl - xl, suffix) == 0;
-}
 
 static char *basename_noext(const char *path) {
     const char *slash = strrchr(path, '/');
@@ -470,6 +453,7 @@ DictMmap* dict_load_any(const char *path, DictFormat fmt, volatile gint *cancel_
 
     gint64 start_time = g_get_monotonic_time();
     DictMmap *dict = NULL;
+    errno = 0; /* checked below; don't blame this file for an earlier error */
     switch (fmt) {
         case DICT_FORMAT_DSL:
             dict = (DictMmap*)dict_mmap_open(path, cancel_flag, expected_generation);
@@ -633,7 +617,10 @@ static void discover_with_find(const char *dirpath, GList **candidates_out, vola
         expanded = g_canonicalize_filename(dirpath, NULL);
     }
 
-    const char *argv[] = { "find", expanded, "-maxdepth", "10", "-type", "f", NULL };
+    const char *argv[] = { "find", expanded, "-maxdepth", "10",
+                           "-mindepth", "1",
+                           "(", "-name", ".*", "-o", "(", "-type", "d", "-iname", "*.files", ")", ")", "-prune",
+                           "-o", "-type", "f", "-print", NULL };
     
     GError *err = NULL;
     GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);

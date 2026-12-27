@@ -9,7 +9,7 @@
 
 typedef struct {
     char *headword;
-    uint32_t d_off;
+    uint64_t d_off;
     uint32_t d_len;
 } DslIndexEntry;
 
@@ -81,7 +81,7 @@ gboolean build_dsl_index_only_cache(const char *dsl_path, volatile gint *cancel_
                     entries = realloc(entries, entry_cap * sizeof(DslIndexEntry)); \
                 } \
                 entries[entry_count].headword = hws[_i]; \
-                entries[entry_count].d_off = (uint32_t)def_offset; \
+                entries[entry_count].d_off = def_offset; \
                 entries[entry_count].d_len = (uint32_t)def_len; \
                 entry_count++; \
             } \
@@ -177,7 +177,6 @@ gboolean build_dsl_index_only_cache(const char *dsl_path, volatile gint *cancel_
         for (size_t i = 0; i < entry_count; i++) g_free(entries[i].headword);
         free(entries);
         dict_hw_builder_free(hw);
-        unlink(hw_path);
         g_free(hw_path);
         return FALSE;
     }

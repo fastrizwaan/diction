@@ -14,7 +14,7 @@
 
 typedef struct ResourceReader ResourceReader;
 
-/* Create a reader for a ZIP file. Scans the central directory, builds index.
+/* Create a reader for a ZIP or tar archive. It is indexed on first access.
  * extract_dir: directory to cache extracted files (will be created if needed).
  * Returns NULL on failure. */
 ResourceReader* resource_reader_open_archive(const char *archive_path, const char *extract_dir);

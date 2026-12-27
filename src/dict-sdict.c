@@ -240,56 +240,27 @@ DictMmap* parse_sdict_file(const char *path, volatile gint *cancel_flag, gint ex
     else bookname = g_strndup((char*)title_raw, title_size);
     g_free(title_raw);
 
+    DictMmap *cached = dict_mmap_open_cached(path);
+    if (cached) {
+        if (!cached->name) cached->name = g_steal_pointer(&bookname);
+        g_free(bookname);
+        fclose(f);
+        return cached;
+    }
+
+    if ((guint64)header.wordCount > (guint64)src_st.st_size / sizeof(IndexElement)) {
+        fprintf(stderr, "[SDICT] Implausible word count %u: %s\n", header.wordCount, path);
+        g_free(bookname);
+        fclose(f);
+        return NULL;
+    }
+
     dict_cache_ensure_dir();
     char *cache_path = dict_cache_path_for(path);
-    const char *sources[] = {path};
-
-    if (dict_cache_is_valid(cache_path, path)) {
-        int fd = open(cache_path, O_RDONLY);
-        if (fd >= 0) {
-            struct stat st;
-            if (fstat(fd, &st) == 0) {
-                const char *data = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-                if (data != MAP_FAILED) {
-                    fprintf(stderr, "[SDICT] Cache loaded successfully: %s\n", cache_path);
-                    DictMmap *dict = g_new0(DictMmap, 1);
-                    close(fd); /* the mapping stays valid */
-                    fd = -1;
-                    dict->fd = -1;
-                    dict->data = data;
-                    dict->size = st.st_size;
-                    dict->name = bookname;
-                    char *hw_path = dict_hw_index_path_for(path);
-                    dict->index = flat_index_open(hw_path);
-                    g_free(hw_path);
-
-                    if (!dict->index || dict->index->count == 0 || !flat_index_validate(dict->index)) {
-                        fprintf(stderr, "[SDICT] Cache index missing or invalid, rebuilding\n");
-                        dict->name = NULL;
-                        dict_mmap_close(dict);
-                    } else {
-                        const char *m_name = flat_index_get_metadata(dict->index, "dict_name");
-                        if (m_name && !dict->name) dict->name = g_strdup(m_name);
-                        dict->is_compressed = TRUE;
-                        dict->chunk_reader = dict_chunk_reader_new(dict->data, dict->size, (const DictCacheHeader*)dict->data);
-                        g_free(cache_path);
-                        fclose(f);
-                        return dict;
-                    }
-                } else {
-                    fprintf(stderr, "[SDICT] Cache mmap failed: %s (size=%zu)\n", cache_path, (size_t)st.st_size);
-                }
-            }
-            if (fd >= 0) close(fd);
-        }
-    }
 
     /* Build cache */
     fprintf(stderr, "[SDICT] Building cache: %s (words=%u)\n", cache_path, header.wordCount);
-    fflush(stderr);
     DictCacheBuilder *builder = dict_cache_builder_new(cache_path, header.wordCount);
-    fprintf(stderr, "[SDICT] Cache builder: %p\n", (void*)builder);
-    fflush(stderr);
     if (!builder) {
         fprintf(stderr, "[SDICT] Failed to create cache builder for %s\n", cache_path);
         g_free(bookname);
@@ -298,47 +269,31 @@ DictMmap* parse_sdict_file(const char *path, volatile gint *cancel_flag, gint ex
         return NULL;
     }
 
-    if (header.wordCount > 1000000) {
-         fprintf(stderr, "[SDICT] WordCount too large: %u\n", header.wordCount);
-         dict_cache_builder_free(builder);
-         g_free(bookname);
-         g_free(cache_path);
-         fclose(f);
-         return NULL;
-    }
-    
-    struct stat st_dict;
-    uint64_t dict_file_size = 0;
-    if (fstat(fileno(f), &st_dict) == 0) dict_file_size = st_dict.st_size;
-    fprintf(stderr, "[SDICT] dict_file_size=%lu\n", (unsigned long)dict_file_size);
-    fflush(stderr);
-
-    FlatTreeEntry *entries = g_malloc0(header.wordCount * sizeof(FlatTreeEntry));
-    fprintf(stderr, "[SDICT] entries alloc OK: %p\n", (void*)entries);
-    fflush(stderr);
+    uint64_t dict_file_size = (uint64_t)src_st.st_size;
+    FlatTreeEntry *entries = g_new0(FlatTreeEntry, header.wordCount);
     uint32_t count = 0;
-    uint32_t pos = header.fullIndexOffset;
+    uint64_t pos = header.fullIndexOffset;
 
     for (uint32_t i = 0; i < header.wordCount; i++) {
         if (cancel_flag && g_atomic_int_get(cancel_flag) != expected) break;
         
         if (pos + 8 > dict_file_size) {
-            fprintf(stderr, "[SDICT] Index overflow at entry %u, pos %u\n", i, pos);
+            fprintf(stderr, "[SDICT] Index overflow at entry %u, pos %" G_GUINT64_FORMAT "\n", i, pos);
             break;
         }
         
         if (fseek(f, pos, SEEK_SET) != 0) {
-            fprintf(stderr, "[SDICT] Seek failed at pos %u\n", pos);
+            fprintf(stderr, "[SDICT] Seek failed at pos %" G_GUINT64_FORMAT "\n", pos);
             break;
         }
         IndexElement el;
         if (fread(&el, 1, sizeof(el), f) != sizeof(el)) {
-            fprintf(stderr, "[SDICT] Read failed at pos %u\n", pos);
+            fprintf(stderr, "[SDICT] Read failed at pos %" G_GUINT64_FORMAT "\n", pos);
             break;
         }
         
         if (el.nextWord < sizeof(el)) {
-            fprintf(stderr, "[SDICT] Invalid nextWord %u at pos %u\n", el.nextWord, pos);
+            fprintf(stderr, "[SDICT] Invalid nextWord %u at pos %" G_GUINT64_FORMAT "\n", el.nextWord, pos);
             break;
         }
         uint32_t word_size = el.nextWord - sizeof(el);
@@ -350,7 +305,7 @@ DictMmap* parse_sdict_file(const char *path, volatile gint *cancel_flag, gint ex
 
         char *word_buf = g_malloc0(word_size + 1);
         if (fread(word_buf, 1, word_size, f) != word_size) {
-            fprintf(stderr, "[SDICT] Truncated headword at pos %u\n", pos);
+            fprintf(stderr, "[SDICT] Truncated headword at pos %" G_GUINT64_FORMAT "\n", pos);
             g_free(word_buf);
             break;
         }
@@ -403,93 +358,19 @@ DictMmap* parse_sdict_file(const char *path, volatile gint *cancel_flag, gint ex
 
         if ((i + 1) % 1000 == 0 && header.wordCount > 0) {
             settings_scan_progress_notify(path, (int)((i + 1) * 100 / header.wordCount));
-            fprintf(stderr, "[SDICT] Indexed %u/%u entries...\n", i + 1, header.wordCount);
         }
     }
 
-    fprintf(stderr, "[SDICT] Loop finished. count=%u\n", count);
-    dict_cache_builder_flush(builder);
-
-    dict_cache_builder_finalize(builder, entries, count);
-
-    /* Build SQLite headword index */
-    if (count > 0) {
-        char *hw_path = dict_hw_index_path_for(path);
-        int hw_fd = open(cache_path, O_RDONLY);
-        if (hw_fd >= 0) {
-            struct stat hw_st;
-            if (fstat(hw_fd, &hw_st) == 0 && hw_st.st_size > 0) {
-                const char *hw_map = mmap(NULL, (size_t)hw_st.st_size, PROT_READ, MAP_PRIVATE, hw_fd, 0);
-                if (hw_map != MAP_FAILED) {
-                    DictHwBuilder *hw = dict_hw_builder_new(hw_path);
-                    if (hw) {
-                        for (size_t i = 0; i < (size_t)count; i++) {
-                            dict_hw_builder_add(hw,
-                                hw_map + entries[i].h_off,
-                                entries[i].h_len,
-                                entries[i].d_off,
-                                entries[i].d_len);
-                        }
-                        dict_hw_builder_set_metadata(hw, "source_path", path);
-                        if (bookname) dict_hw_builder_set_metadata(hw, "dict_name", bookname);
-                        dict_hw_builder_finalize(hw);
-                        struct stat hw_src_st;
-                        if (stat(path, &hw_src_st) == 0) {
-                            struct utimbuf times = { .actime = hw_src_st.st_mtime, .modtime = hw_src_st.st_mtime };
-                            utime(hw_path, &times);
-                        }
-                    }
-                    munmap((void*)hw_map, (size_t)hw_st.st_size);
-                }
-            }
-            close(hw_fd);
-        }
-        const char *hw_sources[] = { path };
-        dict_cache_sync_mtime(hw_path, hw_sources, 1);
-        g_free(hw_path);
-    }
+    gboolean ok = count > 0 && (!cancel_flag || g_atomic_int_get(cancel_flag) == expected);
+    if (ok) dict_cache_builder_finalize(builder, entries, count);
     dict_cache_builder_free(builder);
-    dict_cache_sync_mtime(cache_path, sources, 1);
-
+    if (ok) ok = dict_hw_index_build_from_cache(path, entries, count, bookname);
     g_free(entries);
     g_free(cache_path);
     fclose(f);
 
-    /* Open the newly built cache */
-    char *final_cache_path = dict_cache_path_for(path);
-    int fd = open(final_cache_path, O_RDONLY);
-    g_free(final_cache_path);
-
-    if (fd < 0) {
-        g_free(bookname);
-        return NULL;
-    }
-    struct stat final_st;
-    if (fstat(fd, &final_st) != 0) {
-        close(fd);
-        g_free(bookname);
-        return NULL;
-    }
-    const char *final_data = mmap(NULL, final_st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (final_data == MAP_FAILED) {
-        close(fd);
-        g_free(bookname);
-        return NULL;
-    }
-    DictMmap *dict = g_new0(DictMmap, 1);
-    dict->fd = fd;
-    close(dict->fd);
-    dict->fd = -1;
-    dict->data = final_data;
-    dict->size = final_st.st_size;
-    dict->name = bookname;
-    char *hw_path = dict_hw_index_path_for(path);
-    dict->index = flat_index_open(hw_path);
-    g_free(hw_path);
-    if (dict_cache_is_compressed(dict->data, dict->size)) {
-        dict->is_compressed = TRUE;
-        dict->chunk_reader = dict_chunk_reader_new(dict->data, dict->size, (const DictCacheHeader*)dict->data);
-    }
+    DictMmap *dict = ok ? dict_mmap_open_cached(path) : NULL;
+    if (dict && !dict->name) dict->name = g_steal_pointer(&bookname);
+    g_free(bookname);
     return dict;
 }
-

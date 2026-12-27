@@ -58,7 +58,10 @@ static char* extract_xdxf_xml_from_archive(const char *archive_path, const char 
         }
 
         if (ends_with_ci(name, ".xdxf") || ends_with_ci(name, ".xdxf.dz")) {
-            char *extracted_path = g_build_filename(target_dir, name, NULL);
+            /* Only the file name: an entry path may point outside target_dir. */
+            char *entry_base = g_path_get_basename(name);
+            char *extracted_path = g_build_filename(target_dir, entry_base, NULL);
+            g_free(entry_base);
             char *dirname = g_path_get_dirname(extracted_path);
             g_mkdir_with_parents(dirname, 0755);
             g_free(dirname);
@@ -132,9 +135,15 @@ static char* decompress_xdxf_dz(const char *dz_path, const char *temp_dir, volat
             g_free(out_path);
             return NULL;
         }
-        fwrite(buf, 1, n, out);
+        if (fwrite(buf, 1, n, out) != (size_t)n) { n = -1; break; }
     }
-    fclose(out); gzclose(gz);
+    if (fclose(out) != 0) n = -1;
+    gzclose(gz);
+    if (n < 0) { /* damaged input or a full disk */
+        unlink(out_path);
+        g_free(out_path);
+        return NULL;
+    }
     settings_scan_progress_notify(dz_path, 30);
     return out_path;
 }
@@ -482,32 +491,95 @@ const char* xdxf_get_definition_on_the_fly(DictMmap *dict, const FlatTreeEntry *
     g_free(raw);
 
     if (out_len) *out_len = def_str->len;
-    if (out_to_free) *out_to_free = def_str->str;
+    if (out_to_free) *out_to_free = g_string_free(def_str, FALSE);
     else g_string_free(def_str, TRUE);
 
     return out_to_free ? *out_to_free : NULL;
+}
+
+/* Decode the predefined XML entities and character references in place. */
+static void xdxf_decode_entities(char *text) {
+    static const struct { const char *name; char ch; } named[] = {
+        { "amp;", '&' }, { "lt;", '<' }, { "gt;", '>' }, { "quot;", '"' }, { "apos;", '\'' },
+    };
+
+    char *out = text;
+    for (const char *p = text; *p; ) {
+        if (*p == '&') {
+            const char *next = NULL;
+            if (p[1] == '#') {
+                gboolean hex = p[2] == 'x' || p[2] == 'X';
+                const char *digits = p + (hex ? 3 : 2);
+                char *after = NULL;
+                guint64 code = g_ascii_strtoull(digits, &after, hex ? 16 : 10);
+                /* The encoded form is never longer than the reference itself. */
+                if (g_ascii_isxdigit(*digits) && *after == ';' && code > 0 && code <= 0x10FFFF &&
+                    g_unichar_validate((gunichar)code)) {
+                    out += g_unichar_to_utf8((gunichar)code, out);
+                    next = after + 1;
+                }
+            } else {
+                for (size_t i = 0; i < G_N_ELEMENTS(named); i++) {
+                    if (g_str_has_prefix(p + 1, named[i].name)) {
+                        *out++ = named[i].ch;
+                        next = p + 1 + strlen(named[i].name);
+                        break;
+                    }
+                }
+            }
+            if (next) {
+                p = next;
+                continue;
+            }
+        }
+        *out++ = *p++;
+    }
+    *out = '\0';
+}
+
+/* Text of a <k> element: nested markup such as <opt> removed, entities decoded. */
+static char *xdxf_key_text(const char *data, size_t len) {
+    GString *text = g_string_sized_new(len);
+    const char *end = data + len;
+    for (const char *p = data; p < end; ) {
+        if (*p == '<') {
+            const char *close = memchr(p, '>', end - p);
+            if (!close) break;
+            p = close + 1;
+        } else {
+            g_string_append_c(text, *p++);
+        }
+    }
+
+    xdxf_decode_entities(text->str);
+    text->len = strlen(text->str);
+
+    char *valid = g_utf8_make_valid(text->str, text->len);
+    g_string_free(text, TRUE);
+    char *key = xdxf_collapse_whitespace(valid, TRUE);
+    g_free(valid);
+    return key;
 }
 
 static void extract_keys_and_add(const char *ar_start, size_t d_len, size_t d_off, DictHwBuilder *hw) {
     const char *p = ar_start;
     const char *end = ar_start + d_len;
     while (p < end) {
-        const char *k_start = strstr(p, "<k>");
-        if (!k_start || k_start >= end) break;
-        k_start += 3;
-        const char *k_end = strstr(k_start, "</k>");
-        if (!k_end || k_end >= end) break;
-        
-        size_t k_len = k_end - k_start;
-        if (k_len > 0) {
-            char *k_raw = g_strndup(k_start, k_len);
-            char *k_norm = xdxf_collapse_whitespace(k_raw, TRUE);
-            if (k_norm && *k_norm) {
-                dict_hw_builder_add(hw, k_norm, strlen(k_norm), d_off, d_len);
-            }
-            g_free(k_norm);
-            g_free(k_raw);
-        }
+        const char *k_start = memmem(p, end - p, "<k", 2);
+        if (!k_start || k_start + 2 >= end) break;
+        p = k_start + 2;
+        if (*p != '>' && !g_ascii_isspace(*p)) continue; /* <kref> and the like */
+
+        const char *tag_end = memchr(p, '>', end - p);
+        if (!tag_end) break;
+        p = tag_end + 1;
+        if (tag_end[-1] == '/') continue;
+
+        const char *k_end = memmem(p, end - p, "</k>", 4);
+        if (!k_end) break;
+        char *key = xdxf_key_text(p, k_end - p);
+        if (*key) dict_hw_builder_add(hw, key, strlen(key), d_off, d_len);
+        g_free(key);
         p = k_end + 4;
     }
 }
@@ -540,8 +612,8 @@ static void parse_xdxf_metadata_from_file(const char *xml_path, char **name, cha
                 }
             } else if (xmlStrEqual(n, (const xmlChar*)"title") || xmlStrEqual(n, (const xmlChar*)"description")) {
                 xmlChar *val = xmlTextReaderReadString(reader);
-                if (val && !*name) {
-                    *name = g_strdup((const char*)val);
+                if (val) {
+                    if (!*name) *name = g_strdup((const char*)val);
                     xmlFree(val);
                 }
             } else if (xmlStrEqual(n, (const xmlChar*)"ar")) {
@@ -552,8 +624,10 @@ static void parse_xdxf_metadata_from_file(const char *xml_path, char **name, cha
     xmlFreeTextReader(reader);
 }
 
-static void build_xdxf_index_only_cache(const char *xml_path, const char *orig_path, const char *hw_path, volatile gint *cancel_flag, gint expected) {
-    int fd = open(xml_path, O_RDONLY);
+/* indexed_path is the uncompressed XML; xml_path is what definitions are read
+ * from later, which may be the dictzip file it came from. */
+static void build_xdxf_index_only_cache(const char *indexed_path, const char *xml_path, const char *orig_path, const char *hw_path, volatile gint *cancel_flag, gint expected) {
+    int fd = open(indexed_path, O_RDONLY);
     if (fd < 0) return;
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size == 0) { close(fd); return; }
@@ -568,19 +642,26 @@ static void build_xdxf_index_only_cache(const char *xml_path, const char *orig_p
     const char *p = mmap_data;
     const char *end = mmap_data + size;
     const char *ar_start = NULL;
+    const char *comment = memmem(p, end - p, "<!--", 4);
     int total_ars = 0;
 
     while (p < end) {
         if (cancel_flag && g_atomic_int_get(cancel_flag) != expected) {
             dict_hw_builder_free(hw);
             munmap((void*)mmap_data, size);
-            unlink(hw_path);
             return;
         }
 
         if (!ar_start) {
             const char *match = memmem(p, end - p, "<ar", 3);
             if (!match) break;
+            if (comment && comment < match) {
+                const char *comment_end = memmem(comment, end - comment, "-->", 3);
+                if (!comment_end) break;
+                if (comment_end + 3 > p) p = comment_end + 3;
+                comment = memmem(comment_end, end - comment_end, "<!--", 4);
+                continue;
+            }
             if (match + 3 < end && (match[3] == '>' || g_ascii_isspace(match[3]))) {
                 ar_start = match;
                 p = match + 3;
@@ -605,10 +686,11 @@ static void build_xdxf_index_only_cache(const char *xml_path, const char *orig_p
 
     char *name = NULL, *slang = NULL, *tlang = NULL;
     int lousy_format = XDXF_LOUSY_FORMAT_UNKNOWN;
-    int standard = xdxf_detect_standard_from_file(xml_path);
-    parse_xdxf_metadata_from_file(xml_path, &name, &slang, &tlang, &lousy_format);
+    int standard = xdxf_detect_standard_from_file(indexed_path);
+    parse_xdxf_metadata_from_file(indexed_path, &name, &slang, &tlang, &lousy_format);
 
     dict_hw_builder_set_metadata(hw, "source_path", orig_path);
+    dict_hw_builder_set_metadata(hw, "xml_path", xml_path);
     dict_hw_builder_set_metadata(hw, "xdxf_standard", standard == XDXF_STANDARD_LOUSY ? "1" : "0");
     char lousy_str[16];
     g_snprintf(lousy_str, sizeof(lousy_str), "%d", lousy_format);
@@ -629,61 +711,65 @@ static void build_xdxf_index_only_cache(const char *xml_path, const char *orig_p
     }
 }
 
+static gboolean xdxf_is_archive(const char *path) {
+    return ends_with_ci(path, ".tar.bz2") || ends_with_ci(path, ".tar.gz") ||
+           ends_with_ci(path, ".tar.xz") || ends_with_ci(path, ".tgz") ||
+           ends_with_ci(path, ".zip");
+}
+
 DictMmap* parse_xdxf_file(const char *path, volatile gint *cancel_flag, gint expected) {
     if (cancel_flag && g_atomic_int_get(cancel_flag) != expected) return NULL;
     dict_cache_ensure_dir();
 
     char *hw_path = dict_hw_index_path_for(path);
-    gboolean needs_build = !dict_cache_is_valid(hw_path, path);
-
     char *res_dir = g_strdup_printf("%s.res", hw_path);
-    char *xml_path = NULL;
+    gboolean is_archive = xdxf_is_archive(path);
 
-    if (needs_build) {
-        if (ends_with_ci(path, ".tar.bz2") || ends_with_ci(path, ".tar.gz") || ends_with_ci(path, ".tar.xz") || ends_with_ci(path, ".tgz") || ends_with_ci(path, ".zip")) {
-            xml_path = extract_xdxf_xml_from_archive(path, res_dir, cancel_flag, expected);
-        } else if (ends_with_ci(path, ".xdxf.dz")) {
+    FlatIndex *idx = dict_cache_is_valid(hw_path, path) ? flat_index_open(hw_path) : NULL;
+    if (idx && is_archive) {
+        /* The definitions are read from the extracted file, so it must still exist. */
+        const char *xml = flat_index_get_metadata(idx, "xml_path");
+        if (!xml || !g_file_test(xml, G_FILE_TEST_EXISTS)) {
+            flat_index_close(idx);
+            idx = NULL;
+        }
+    }
+
+    if (!idx) {
+        char *xml_path = is_archive
+            ? extract_xdxf_xml_from_archive(path, res_dir, cancel_flag, expected)
+            : g_strdup(path);
+
+        /* Index offsets into the uncompressed XML. A compressed file inside an
+         * archive is replaced by its content; one given directly only needs a
+         * temporary copy, as dictzip gives random access to the original. */
+        char *indexed_path = NULL;
+        if (xml_path && ends_with_ci(xml_path, ".dz")) {
             g_mkdir_with_parents(res_dir, 0755);
-            xml_path = decompress_xdxf_dz(path, res_dir, cancel_flag, expected);
-        } else {
-            xml_path = g_strdup(path);
-        }
-
-        if (!xml_path) {
-            g_free(res_dir); g_free(hw_path); return NULL;
-        }
-
-        if (ends_with_ci(xml_path, ".xdxf.dz")) {
-            char *temp_dir = g_path_get_dirname(xml_path);
-            char *uncompressed_xml = decompress_xdxf_dz(xml_path, res_dir, cancel_flag, expected);
-            if (xml_path && g_strcmp0(xml_path, path) != 0) g_unlink(xml_path);
-            g_free(xml_path);
-            xml_path = uncompressed_xml;
-            g_free(temp_dir);
-        }
-
-        if (!xml_path) {
-            g_free(res_dir); g_free(hw_path); return NULL;
-        }
-
-        build_xdxf_index_only_cache(xml_path, path, hw_path, cancel_flag, expected);
-
-        if (xml_path && g_strcmp0(xml_path, path) != 0) {
-            // we extracted a temp xml, if it was just uncompressed locally, delete it, or keep it in res_dir
-            if (!ends_with_ci(path, ".tar.bz2") && !ends_with_ci(path, ".tar.gz") && !ends_with_ci(path, ".tar.xz") && !ends_with_ci(path, ".zip") && !ends_with_ci(path, ".tgz")) {
-                unlink(xml_path); 
+            indexed_path = decompress_xdxf_dz(xml_path, res_dir, cancel_flag, expected);
+            if (is_archive) {
+                g_unlink(xml_path);
+                g_free(xml_path);
+                xml_path = g_strdup(indexed_path);
             }
-            g_free(xml_path);
-        } else if (xml_path) {
-            g_free(xml_path);
+        } else {
+            indexed_path = g_strdup(xml_path);
         }
+
+        if (indexed_path) {
+            build_xdxf_index_only_cache(indexed_path, xml_path, path, hw_path, cancel_flag, expected);
+            if (g_strcmp0(indexed_path, xml_path) != 0) {
+                g_unlink(indexed_path);
+                g_rmdir(res_dir);
+            }
+            if (!cancel_flag || g_atomic_int_get(cancel_flag) == expected) {
+                idx = flat_index_open(hw_path);
+            }
+        }
+        g_free(indexed_path);
+        g_free(xml_path);
     }
 
-    if (cancel_flag && g_atomic_int_get(cancel_flag) != expected) {
-        g_free(hw_path); g_free(res_dir); return NULL;
-    }
-
-    FlatIndex *idx = flat_index_open(hw_path);
     if (!idx) { g_free(hw_path); g_free(res_dir); return NULL; }
 
     DictMmap *dict = g_new0(DictMmap, 1);
@@ -707,10 +793,8 @@ DictMmap* parse_xdxf_file(const char *path, volatile gint *cancel_flag, gint exp
     const char *tlang = flat_index_get_metadata(idx, "target_lang");
     if (tlang) dict->target_lang = g_strdup(tlang);
 
-    if (ends_with_ci(path, ".tar.bz2") || ends_with_ci(path, ".tar.gz") || ends_with_ci(path, ".tar.xz") || ends_with_ci(path, ".tgz") || ends_with_ci(path, ".zip")) {
+    if (is_archive) {
         dict->resource_reader = resource_reader_open_archive(path, res_dir);
-        dict->resource_dir = g_strdup(res_dir);
-    } else if (g_file_test(res_dir, G_FILE_TEST_IS_DIR)) {
         dict->resource_dir = g_strdup(res_dir);
     }
     char *source_parent = g_path_get_dirname(path);

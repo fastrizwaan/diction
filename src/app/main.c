@@ -6821,6 +6821,9 @@ int main(int argc, char *argv[]) {
             gui_path_word = (char *)gui_path;
             gui_path = g_canonicalize_filename(gui_path, NULL);
         }
+        if (in_dict && g_file_test(in_dict, G_FILE_TEST_IS_REGULAR)) { /* else it is a name */
+            in_dict = g_canonicalize_filename(in_dict, NULL);
+        }
         if (g_chdir(appdir) != 0) {
             g_warning("Can't open the folder %s", appdir);
         }

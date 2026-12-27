@@ -1204,11 +1204,8 @@ AppSettings* settings_load(void) {
         g_free(settings->scan_modifier_key);
         settings->scan_modifier_key = g_strdup(scan_modifier_key);
     }
-    /* Up to 0.1.0 it was always on: keep it for those who allowed it. Those who
-     * didn't are asked one last time. */
-    settings->global_shortcut_unanswered = !json_object_has_member(obj, "global_shortcut_enabled");
     settings->global_shortcut_enabled =
-        json_object_get_boolean_member_with_default(obj, "global_shortcut_enabled", TRUE);
+        json_object_get_boolean_member_with_default(obj, "global_shortcut_enabled", FALSE);
     const char *global_shortcut = json_string_member_or_null(obj, "global_shortcut");
     if (global_shortcut) {
         g_free(settings->global_shortcut);

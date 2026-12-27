@@ -109,8 +109,10 @@ jobs:
           WORK=$PWD/appimage-work bash appimage/build-appimage.sh build-dir/files "$APPIMAGE_FILE"
           # Does it start and find its dictionary? The second time it uses the index of the first.
           export HOME=$PWD/appimage-home; mkdir -p "$HOME"
+          # It is in another folder each time, like when it is mounted.
           for run in 1 2; do
-              LD_BIND_NOW=1 "$APPIMAGE_FILE" --appimage-extract-and-run --cli serendipity | tee run.txt
+              mkdir -p "$HOME/tmp$run"
+              TMPDIR=$HOME/tmp$run LD_BIND_NOW=1 "$APPIMAGE_FILE" --appimage-extract-and-run --cli serendipity | tee run.txt
               grep -q 'unexpected and fortunate discoveries' run.txt
           done
 

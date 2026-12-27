@@ -1005,12 +1005,20 @@ void settings_upsert_dictionary(AppSettings *settings, const char *name, const c
 
 /* TRUE when the watched folder of a dictionary is gone as a whole, as with a
  * drive that is not mounted. Its dictionaries are kept for when it returns. */
+/* The folder a drive is mounted on often stays behind, empty, without the drive */
+static gboolean directory_is_missing_or_empty(const char *path) {
+    GDir *dir = g_dir_open(path, 0, NULL);
+    gboolean has_entries = dir && g_dir_read_name(dir) != NULL;
+    if (dir) g_dir_close(dir);
+    return !has_entries;
+}
+
 static gboolean settings_dictionary_root_is_missing(AppSettings *settings, const char *path) {
     for (guint i = 0; path && i < settings->dictionary_dirs->len; i++) {
         const char *dir_path = g_ptr_array_index(settings->dictionary_dirs, i);
         char *canonical_dir = settings_canonicalize_path(dir_path);
         gboolean missing = canonical_dir && path_is_inside_dir(path, canonical_dir) &&
-                           !g_file_test(canonical_dir, G_FILE_TEST_IS_DIR);
+                           directory_is_missing_or_empty(canonical_dir);
         g_free(canonical_dir);
         if (missing) return TRUE;
     }
@@ -1658,7 +1666,9 @@ gboolean settings_import_dictionary(AppSettings *settings, const char *src_path)
             primary_suffix = import_suffixes[i];
         }
     }
-    if (!primary_suffix) {
+    gboolean is_archive = primary_suffix &&
+        (strstr(primary_suffix, "tar.") || ends_with_ci(primary_suffix, ".tgz") || ends_with_ci(primary_suffix, ".zip"));
+    if (!primary_suffix || (is_archive && !xdxf_archive_has_dictionary(src_path))) {
         g_free(dest_dir);
         return FALSE;
     }

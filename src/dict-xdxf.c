@@ -27,6 +27,24 @@ static int ends_with_ci(const char *s, const char *suffix) {
     return strcasecmp(s + sl - xl, suffix) == 0;
 }
 
+gboolean xdxf_archive_has_dictionary(const char *archive_path) {
+    struct archive *a = archive_read_new();
+    struct archive_entry *entry;
+    gboolean found = FALSE;
+
+    archive_read_support_format_all(a);
+    archive_read_support_filter_all(a);
+    if (archive_read_open_filename(a, archive_path, 10240) == ARCHIVE_OK) {
+        while (!found && archive_read_next_header(a, &entry) == ARCHIVE_OK) {
+            const char *name = archive_entry_pathname(entry);
+            found = name && archive_entry_filetype(entry) != AE_IFDIR &&
+                    (ends_with_ci(name, ".xdxf") || ends_with_ci(name, ".xdxf.dz"));
+        }
+    }
+    archive_read_free(a);
+    return found;
+}
+
 static char* extract_xdxf_xml_from_archive(const char *archive_path, const char *target_dir, volatile gint *cancel_flag, gint expected) {
     settings_scan_progress_notify(archive_path, 5);
     struct archive *a = archive_read_new();

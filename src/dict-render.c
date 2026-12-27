@@ -423,7 +423,7 @@ static const char *css_skip_parens(const char *p, const char *end) {
 }
 
 /* Adapts the colors in a value such as "1px solid #ccc" and keeps the rest */
-static char *rewrite_colors_in_value(const char *value, gboolean dark_mode, gboolean is_background) {
+static char *rewrite_colors_in_value(const char *value, gboolean dark_mode, gboolean is_border) {
     GString *out = g_string_new("");
     const char *end = value + strlen(value);
     const char *p = value;
@@ -450,7 +450,13 @@ static char *rewrite_colors_in_value(const char *value, gboolean dark_mode, gboo
         }
 
         char *token = g_strndup(p, next - p);
-        char *color = is_color ? adjust_color_value_for_theme(token, dark_mode, is_background) : NULL;
+        char *color = NULL;
+        if (is_color && is_border && dark_mode &&
+            (g_ascii_strcasecmp(token, "black") == 0 || strcmp(token, "#000") == 0 || strcmp(token, "#000000") == 0)) {
+            color = g_strdup("#5a5a5a"); /* a black line would not show */
+        } else if (is_color) {
+            color = adjust_color_value_for_theme(token, dark_mode, TRUE);
+        }
         g_string_append(out, color ? color : token);
         g_free(color);
         g_free(token);
@@ -541,7 +547,7 @@ static char *rewrite_style_for_theme(const char *style, gboolean dark_mode) {
             themed_val = adjust_color_value_for_theme(val, dark_mode, is_background);
         } else if (g_ascii_strcasecmp(prop, "background") == 0 ||
                    g_str_has_prefix(prop, "border")) {
-            themed_val = rewrite_colors_in_value(val, dark_mode, TRUE);
+            themed_val = rewrite_colors_in_value(val, dark_mode, g_str_has_prefix(prop, "border"));
         } else {
             themed_val = g_strdup(val);
         }

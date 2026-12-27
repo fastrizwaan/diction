@@ -1,0 +1,5 @@
+#!/bin/sh
+# Starts the bundled program that this file is named after, with the bundled
+# libraries.
+exec "$DICTION_APPDIR/lib/@LDSO@" --library-path "$DICTION_APPDIR/lib" --argv0 "$0" \
+    "$DICTION_APPDIR/lib/programs/${0##*/}" "$@"

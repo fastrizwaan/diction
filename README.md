@@ -24,7 +24,16 @@ Diction is a dictionary app for Linux, made with GTK 4 and libadwaita. It comes 
 
 ## Install
 
-Download the `.flatpak` file for your computer from the [latest release](https://github.com/fastrizwaan/diction/releases/latest) (most computers are x86_64), then:
+Download a file for your computer from the [latest release](https://github.com/fastrizwaan/diction/releases/latest) (most computers are x86_64).
+
+**AppImage**: allow the file to run, then open it. Nothing to install.
+
+```bash
+chmod +x Diction-*.AppImage
+./Diction-*.AppImage
+```
+
+**Flatpak**, which also adds Diction to the GNOME search:
 
 ```bash
 flatpak install --user ./Diction-*.flatpak
@@ -48,14 +57,15 @@ Open **Preferences → Dictionaries**, then add a folder with dictionaries or im
 
 ## Look up words from other apps
 
-Turn on **Clipboard Scan Popup** in **Preferences → System**, or set a keyboard shortcut in your system's settings for one of these commands:
+In **Preferences → System**, turn on **Clipboard Scan Popup**, or **Look Up Selected Text** for a keyboard shortcut (Super+Alt+L) that works while Diction is running (not in the AppImage). You can also set a keyboard shortcut in your system's settings for one of these commands:
 
 ```bash
 flatpak run io.github.fastrizwaan.diction --scan   # the Flatpak
+./Diction-*.AppImage --scan                        # the AppImage
 diction --scan                                     # built from source
 ```
 
-It looks up the selected or copied text. The version built from source needs `wl-clipboard` (Wayland) or `xclip` (X11) for this.
+It looks up the selected or copied text. The version built from source needs `wl-clipboard` for this on Wayland.
 
 ## Build
 
@@ -67,13 +77,17 @@ flatpak/install.sh
 
 This needs `flatpak-builder` and the GNOME 51 runtime and SDK. It downloads WordNet and includes it.
 
+### AppImage
+
+`appimage/build-appimage.sh APP_TREE Diction.AppImage` makes it from the Flatpak build: `APP_TREE` is the `files` folder that `flatpak-builder` leaves in its build folder.
+
 ### From source
 
 <details>
 <summary>Packages needed on Debian or Ubuntu</summary>
 
 ```bash
-sudo apt install build-essential meson ninja-build libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libglib2.0-dev libjson-glib-dev zlib1g-dev libarchive-dev libzstd-dev liblzma-dev libbz2-dev liblzo2-dev libxml2-dev libsqlite3-dev libsoup-3.0-dev wl-clipboard xclip
+sudo apt install build-essential meson ninja-build libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libglib2.0-dev libjson-glib-dev zlib1g-dev libarchive-dev libzstd-dev liblzma-dev libbz2-dev liblzo2-dev libxml2-dev libsqlite3-dev libsoup-3.0-dev wl-clipboard
 ```
 </details>
 
@@ -81,7 +95,7 @@ sudo apt install build-essential meson ninja-build libgtk-4-dev libadwaita-1-dev
 <summary>Packages needed on Fedora</summary>
 
 ```bash
-sudo dnf install gcc meson ninja-build gtk4-devel libadwaita-devel webkitgtk6.0-devel glib2-devel json-glib-devel zlib-devel libarchive-devel libzstd-devel xz-devel bzip2-devel lzo-devel libxml2-devel sqlite-devel libsoup3-devel wl-clipboard xclip
+sudo dnf install gcc meson ninja-build gtk4-devel libadwaita-devel webkitgtk6.0-devel glib2-devel json-glib-devel zlib-devel libarchive-devel libzstd-devel xz-devel bzip2-devel lzo-devel libxml2-devel sqlite-devel libsoup3-devel wl-clipboard
 ```
 
 On Silverblue or Kinoite, use a toolbox for this, or `rpm-ostree install`.

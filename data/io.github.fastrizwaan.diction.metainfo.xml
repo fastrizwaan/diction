@@ -68,6 +68,17 @@
   </supports>
 
   <releases>
+    <release version="0.1.1" date="2026-12-27">
+      <url type="details">https://github.com/fastrizwaan/diction/releases/tag/v0.1.1</url>
+      <description>
+        <ul>
+          <li>The keyboard shortcut dialog no longer comes back at every start: the shortcut is off until you turn it on in Preferences</li>
+          <li>The keyboard shortcut now works once you allow it</li>
+          <li>Looking up selected text works on X11 without extra programs</li>
+          <li>Also available as an AppImage</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-27">
       <url type="details">https://github.com/fastrizwaan/diction/releases/tag/v0.1.0</url>
       <description>

@@ -1,5 +1,5 @@
-# Builds Diction for x86_64 and aarch64: a Flatpak bundle and a tarball of the
-# app's /app tree (which FlatPark's package downloads).
+# Builds Diction for x86_64 and aarch64: a Flatpak bundle, an AppImage and a
+# tarball of the app's /app tree (which FlatPark's package downloads).
 #
 # - Pushing a version tag (v0.2.0) builds it and publishes the GitHub release,
 #   with the release notes from the metainfo. A published version is never
@@ -66,6 +66,11 @@ jobs:
           flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           GNOME=$(sed -n "s/^runtime-version: *'\([^']*\)'.*/\1/p" "$MANIFEST")
           flatpak install -y --noninteractive --or-update flathub "org.gnome.Platform//$GNOME" "org.gnome.Sdk//$GNOME"
+          # Mesa for the AppImage, in the version the GNOME runtime uses
+          MESA=$(flatpak info -m "org.gnome.Platform//$GNOME" |
+              awk '/^\[/ { on = ($0 == "[Extension org.freedesktop.Platform.Timezones]") }
+                   on && /^version *=/ { sub(/^version *= */, ""); print; exit }')
+          flatpak install -y --noninteractive --or-update flathub "org.freedesktop.Platform.GL.default//$MESA"
 
       - uses: actions/cache@v6
         with:
@@ -97,6 +102,17 @@ jobs:
               --sort=name --owner=0 --group=0 --numeric-owner \
               -czf "out/diction-$VER-${{ matrix.arch }}.tar.gz" files
           ls -l out
+
+      - name: AppImage
+        run: |
+          APPIMAGE_FILE=out/Diction-$VER-${{ matrix.arch }}.AppImage
+          WORK=$PWD/appimage-work bash appimage/build-appimage.sh build-dir/files "$APPIMAGE_FILE"
+          # Does it start and find its dictionary? The second time it uses the index of the first.
+          export HOME=$PWD/appimage-home; mkdir -p "$HOME"
+          for run in 1 2; do
+              LD_BIND_NOW=1 "$APPIMAGE_FILE" --appimage-extract-and-run --cli serendipity | tee run.txt
+              grep -q 'unexpected and fortunate discoveries' run.txt
+          done
 
       - uses: actions/upload-artifact@v7
         with:
@@ -132,6 +148,7 @@ jobs:
               print()
           print("## Downloads\n")
           print("Most computers are x86_64; aarch64 is for ARM.\n")
+          print("- **AppImage**: allow the file to run (`chmod +x`), then open it. Nothing to install.")
           print("- **Flatpak**: `flatpak install --user ./Diction-*.flatpak`")
           print("- **diction-….tar.gz**: Diction's Flatpak files, for people who package it elsewhere.\n")
           print("The bundled dictionary is made from [Open English WordNet](https://en-word.net/), "

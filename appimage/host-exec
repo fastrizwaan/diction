@@ -1,0 +1,20 @@
+#!/bin/sh
+# Starts a program of the system with the environment and folder Diction was
+# started with, without the AppImage's data paths. Used as GIO_LAUNCH_DESKTOP,
+# so it does what gio-launch-desktop does.
+
+for v in $DICTION_HOST_VARS; do
+    if eval "[ \"\${DICTION_HOST_SET_$v-}\" = 1 ]"; then
+        eval "export $v=\"\$DICTION_HOST_$v\""
+    else
+        unset "$v"
+    fi
+    unset "DICTION_HOST_$v" "DICTION_HOST_SET_$v"
+done
+cd "$DICTION_HOST_PWD" 2>/dev/null || cd /
+unset DICTION_HOST_VARS DICTION_HOST_PWD DICTION_APPDIR
+
+if [ -n "${GIO_LAUNCHED_DESKTOP_FILE+x}" ]; then
+    export GIO_LAUNCHED_DESKTOP_FILE_PID=$$
+fi
+exec "$@"

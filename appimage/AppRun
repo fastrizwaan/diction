@@ -1,0 +1,55 @@
+#!/bin/sh
+# Diction AppImage entry point.
+#
+# Diction and the libraries it uses come from its Flatpak build and are started
+# with the glibc they were built for, so the AppImage doesn't depend on the
+# versions installed on the computer. A browser that Diction opens gets back
+# the environment Diction was started with (host-exec).
+
+HERE=$(dirname "$(readlink -f "$0")")
+
+DICTION_HOST_VARS="PATH XDG_DATA_DIRS GIO_MODULE_DIR GIO_LAUNCH_DESKTOP GTK_PATH GDK_DEBUG GCONV_PATH
+XKB_CONFIG_ROOT XLOCALEDIR __EGL_VENDOR_LIBRARY_DIRS LIBGL_DRIVERS_PATH GBM_BACKENDS_PATH DRIRC_CONFIGDIR
+VK_DRIVER_FILES GST_PLUGIN_SYSTEM_PATH_1_0 GST_PLUGIN_PATH_1_0 GST_PLUGIN_SCANNER_1_0 GST_REGISTRY_1_0
+WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS"
+for v in $DICTION_HOST_VARS; do
+    eval "if [ \"\${$v+x}\" = x ]; then export DICTION_HOST_SET_$v=1 DICTION_HOST_$v=\"\$$v\"; fi"
+done
+export DICTION_HOST_VARS DICTION_HOST_PWD="$PWD"
+# Diction makes this its current folder. WebKit's helper programs and the
+# certificate settings are found from there: build-appimage.sh makes their
+# built-in paths relative.
+export DICTION_APPDIR="$HERE"
+
+# gst-launch-1.0 and wl-paste
+export PATH="$HERE/bin:$PATH"
+export XDG_DATA_DIRS="$HERE/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export GIO_LAUNCH_DESKTOP="$HERE/host-exec"
+# Modules and drivers of the system are built for other library versions.
+export GIO_MODULE_DIR="$HERE/gio-modules"
+export GTK_PATH="$HERE/lib/gtk-4.0"
+export GCONV_PATH="$HERE/lib/gconv"
+export XKB_CONFIG_ROOT="$HERE/share/X11/xkb"
+export XLOCALEDIR="$HERE/share/X11/locale"
+# The desktop's own file chooser, when it has one
+export GDK_DEBUG="${GDK_DEBUG:+$GDK_DEBUG,}portals"
+
+# Sound
+export GST_PLUGIN_SYSTEM_PATH_1_0="$HERE/lib/gstreamer-1.0"
+export GST_PLUGIN_PATH_1_0=
+export GST_PLUGIN_SCANNER_1_0="$HERE/bin/gst-plugin-scanner"
+export GST_REGISTRY_1_0="${XDG_CACHE_HOME:-$HOME/.cache}/diction/gstreamer-appimage.bin"
+
+# Graphics: the bundled Mesa, through OpenGL. GTK draws without the graphics
+# card when Mesa has no driver for it. No Vulkan drivers are bundled.
+export __EGL_VENDOR_LIBRARY_DIRS="$HERE/share/glvnd/egl_vendor.d"
+export LIBGL_DRIVERS_PATH="$HERE/lib/dri"
+export GBM_BACKENDS_PATH="$HERE/lib/gbm"
+export DRIRC_CONFIGDIR="$HERE/share/drirc.d"
+export VK_DRIVER_FILES=/nonexistent
+
+# WebKit's own sandbox expects its programs and libraries in /usr. The pages it
+# shows here are the dictionaries' and Wikipedia's.
+export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+
+exec "$HERE/lib/@LDSO@" --library-path "$HERE/lib" --argv0 diction "$HERE/lib/diction.bin" "$@"

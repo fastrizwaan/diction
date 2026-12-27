@@ -5,6 +5,8 @@
 /flatpak/repo/
 .flatpak-builder/
 *.flatpak
+*.AppImage
+/appimage-work/
 *.log
 __pycache__/
 

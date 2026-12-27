@@ -122,21 +122,33 @@ python3 "$HERE/drop-rpath.py" "$APPDIR"
 
 # Every library those need, found with the runtime's own loader
 mapfile -t objects < <(find "$APPDIR/lib" "$APPDIR/gio-modules" -type f \( -name '*.so*' -o -name diction.bin -o -path '*/programs/*' \) ! -name "$LDSO" ! -path '*/gconv/*')
-for object in "${objects[@]}"; do
-    "$RTLIB/$LDSO" --inhibit-cache --library-path "$APP_TREE/lib:$GL/lib:$RTLIB:$RTLIB/pulseaudio:$RT/lib" --list "$object"
-done > "$WORK/libs.txt"
-if grep 'not found' "$WORK/libs.txt"; then echo "Libraries are missing" >&2; exit 1; fi
-# A library of the computer that builds this would not match the others.
-if sed -n 's/^.* => \(\/[^ ]*\) (.*/\1/p' "$WORK/libs.txt" | sort -u |
-    grep -vF -e "$APPDIR/" -e "$APP_TREE/" -e "$RT/" -e "$GL/"; then
-    echo "These libraries are not from the runtime" >&2; exit 1
-fi
+list_libraries() {  # loader library-path
+    for object in "${objects[@]}"; do
+        "$1" --inhibit-cache --library-path "$2" --list "$object"
+    done > "$WORK/libs.txt"
+    if grep 'not found' "$WORK/libs.txt"; then echo "Libraries are missing" >&2; exit 1; fi
+}
+list_libraries "$RTLIB/$LDSO" "$APP_TREE/lib:$GL/lib:$RTLIB:$RTLIB/pulseaudio:$RT/lib"
 sed -n 's/^[[:space:]]*\([^ /]*\) => \(\/[^ ]*\) (.*/\1 \2/p' "$WORK/libs.txt" | sort -u |
 while read -r name path; do
-    case $path in "$APPDIR"/*) continue ;; esac
+    case $path in
+        "$APPDIR"/*) continue ;;
+        "$APP_TREE"/*|"$GL"/*|"$RT"/*) ;;
+        # The built-in search path of a runtime library, which means the
+        # runtime's /usr, led to the computer that builds this.
+        /usr/*) path=$RT/${path#/usr/} ;;
+        *) echo "$path is not from the runtime" >&2; exit 1 ;;
+    esac
     [ -e "$APPDIR/lib/$name" ] || cp -L "$path" "$APPDIR/lib/$name"
 done
 python3 "$HERE/drop-rpath.py" "$APPDIR/lib"
+
+# Now everything has to come from the AppImage itself.
+mapfile -t -O "${#objects[@]}" objects < <(find "$APPDIR/lib" -maxdepth 1 -name '*.so*' ! -name "$LDSO")
+list_libraries "$APPDIR/lib/$LDSO" "$APPDIR/lib"
+if sed -n 's/^.* => \(\/[^ ]*\) (.*/\1/p' "$WORK/libs.txt" | sort -u | grep -vF "$APPDIR/"; then
+    echo "These libraries are not from the AppImage" >&2; exit 1
+fi
 
 # Data: settings schemas, icons, keyboard layouts and Mesa's configuration
 mkdir -p "$APPDIR/share/glib-2.0" "$APPDIR/share/X11" "$APPDIR/share/icons" "$APPDIR/share/glvnd"

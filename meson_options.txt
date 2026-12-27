@@ -1,0 +1,2 @@
+option('wordnet', type: 'string', value: '',
+  description: 'Folder with the files of an "english-wordnet-YYYY.zip" release, to install WordNet with Diction')

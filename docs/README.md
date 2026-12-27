@@ -1,4 +1,4 @@
-# Diction
+# Diction: technical documentation
 
 Diction is a modern, high-performance dictionary application built for Linux using GTK4, Libadwaita, and WebKitGTK. It is designed to handle hundreds of large dictionary archives simultaneously while providing instantaneous search results, rich HTML rendering, and full-text search capabilities.
 
@@ -11,7 +11,9 @@ Diction is capable of loading, indexing, and rendering a wide variety of standar
 - **BGL** (Babylon Glossary)
 - **Slob** (Aard Dictionary format)
 - **Dictd** (DICT protocol offline archives)
-- **Diction HTML5** (The engine's native, highly optimized HTML format)
+- **SDictionary** (.dct)
+- **ZIM** (Kiwix archives)
+- **Wikipedia** (looked up online)
 
 ## Key Features
 - **Instantaneous Search**: Relies on a highly optimized custom indexing engine utilizing memory-mapped binary search trees (O(log N)) and SQLite for zero-latency lookups across millions of entries.
@@ -19,6 +21,18 @@ Diction is capable of loading, indexing, and rendering a wide variety of standar
 - **Full-Text Search (FTS)**: Built-in deep text search via SQLite FTS5, allowing users to query within the definition bodies across all loaded dictionaries.
 - **Rich Media Rendering**: Leverages WebKitGTK with a custom `dict://` URI scheme handler to display images and play audio pronunciations extracted directly from `.mdd` or `.zip` resource files on-the-fly without dumping to disk.
 - **Modern Adaptive UI**: Built natively for the GNOME desktop environment using Libadwaita, fully responsive, and supports dynamic light/dark mode with customized typography and CSS themes.
+
+## Source Layout
+| Folder | Contents |
+|---|---|
+| `src/app/` | The window, preferences, tray icon, scan popup and the GNOME search provider |
+| `src/core/` | Settings, loading dictionaries, headword and full-text indexes, search, caches |
+| `src/formats/` | One reader for each dictionary format, and the decompressors they need |
+| `src/render/` | Turning entries into HTML, and the color themes |
+| `data/` | Desktop files, icons, D-Bus services and color themes |
+| `flatpak/` | The Flatpak manifest |
+| `tools/` | `make-wordnet.py`, which makes the bundled dictionary, and helpers for looking into MDX files |
+| `docs/notes/` | Old notes and plans |
 
 ## Documentation Index
 To understand the intricate internals of the Diction application, please explore the following documentation files:
@@ -41,3 +55,5 @@ Explore how each specific dictionary format is parsed, indexed, decompressed, an
 - [Slob](Slob.md)
 - [BGL (Babylon)](BGL.md)
 - [Dictd](Dictd.md)
+
+SDictionary (`.dct`), ZIM and Wikipedia have no page of their own: see `dict-sdict.c`, `dict-zim.c` and `dict-wiki.c` in `src/formats/`.

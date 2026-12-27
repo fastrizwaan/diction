@@ -1,5 +1,5 @@
-// mdx_langpair.c — comprehensive MDX language pair detector
-// gcc -O2 mdx_langpair.c -o mdx_langpair
+// mdx-langpair.c — comprehensive MDX language pair detector
+// gcc -O2 mdx-langpair.c -o mdx-langpair
 //
 // Strategy (in priority order):
 //   1. Parse MDX XML header for GeneratedByEngineVersion, Title, Description

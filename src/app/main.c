@@ -5159,11 +5159,17 @@ static void show_about_dialog(GSimpleAction *action, GVariant *parameter, gpoint
         adw_about_dialog_set_application_name(ADW_ABOUT_DIALOG(dialog), "Diction");
         adw_about_dialog_set_application_icon(ADW_ABOUT_DIALOG(dialog), "io.github.fastrizwaan.diction");
         adw_about_dialog_set_comments(ADW_ABOUT_DIALOG(dialog), "A high-performance, multi-format offline dictionary.");
-        adw_about_dialog_set_version(ADW_ABOUT_DIALOG(dialog), "0.1.0");
+        adw_about_dialog_set_version(ADW_ABOUT_DIALOG(dialog), DICTION_VERSION);
         adw_about_dialog_set_developer_name(ADW_ABOUT_DIALOG(dialog), "Mohammed Asif Ali Rizvan");
         adw_about_dialog_set_website(ADW_ABOUT_DIALOG(dialog), "https://github.com/fastrizwaan/diction");
-        adw_about_dialog_set_copyright(ADW_ABOUT_DIALOG(dialog), "© 2024 Mohammed Asif Ali Rizvan");
+        adw_about_dialog_set_copyright(ADW_ABOUT_DIALOG(dialog), "© 2024-2026 Mohammed Asif Ali Rizvan");
         adw_about_dialog_set_license(ADW_ABOUT_DIALOG(dialog), "GPL-3.0-or-later");
+        adw_about_dialog_add_legal_section(ADW_ABOUT_DIALOG(dialog), "Open English WordNet",
+            "© 2019-present The Open English WordNet team", GTK_LICENSE_CUSTOM,
+            "The bundled dictionary is made from <a href=\"https://en-word.net/\">Open English WordNet</a>, "
+            "under the <a href=\"https://creativecommons.org/licenses/by/4.0/\">Creative Commons Attribution 4.0</a> "
+            "license. It is derived from <a href=\"https://wordnet.princeton.edu/\">Princeton WordNet</a>, "
+            "under the WordNet License.");
         adw_dialog_present(dialog, GTK_WIDGET(window));
     }
 }

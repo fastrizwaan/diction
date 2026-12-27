@@ -8,7 +8,7 @@ StartupNotify=true
 DBusActivatable=true
 X-GNOME-SingleWindow=true
 X-Flatpak-RenameFrom=io.github.fastrizwaan.diction.desktop;
-Categories=Utility;Education;Dictionary;
+Categories=Education;Dictionary;
 
 # Generic Name
 GenericName=Dictionary
@@ -25,7 +25,7 @@ GenericName[bn]=অভিধান
 GenericName[ja]=辞書
 
 # Comment
-Comment=A high-performance, multi-format offline dictionary
+Comment=Look up words in many dictionaries at once
 Comment[ru]=Высокопроизводительный офлайн-словарь с поддержкой множества форматов
 Comment[zh_CN]=一款高性能的离线词典，支持多种词典格式
 Comment[es]=Un diccionario sin conexión de alto rendimiento con soporte para múltiples formatos

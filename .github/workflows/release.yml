@@ -1,0 +1,147 @@
+# Builds Diction for x86_64 and aarch64: a Flatpak bundle and a tarball of the
+# app's /app tree (which FlatPark's package downloads).
+#
+# - Pushing a version tag (v0.2.0) builds it and publishes the GitHub release,
+#   with the release notes from the metainfo. A published version is never
+#   replaced: make a new one instead.
+# - Pushes to main and pull requests that touch the code or the packaging are
+#   only built; the files are kept with the workflow run for a week.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['**.md', 'docs/**', 'screenshots/**']
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**', 'screenshots/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_ID: io.github.fastrizwaan.diction
+  MANIFEST: flatpak/io.github.fastrizwaan.diction.yaml
+  METAINFO: data/io.github.fastrizwaan.diction.metainfo.xml
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      # flatpak-builder needs to create namespaces.
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the version and the metadata
+        run: |
+          VER=$(sed -n "s/^ *version *: *'\([^']*\)'.*/\1/p" meson.build | head -n1)
+          LATEST=$(grep -o '<release version="[^"]*"' "$METAINFO" | head -n1 | cut -d'"' -f2)
+          echo "meson.build $VER, metainfo $LATEST"
+          [ -n "$VER" ] && [ "$VER" = "$LATEST" ] || { echo "::error::The versions differ"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$VER" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME doesn't match version $VER"; exit 1
+          fi
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          appstreamcli validate --no-net "$METAINFO"
+
+      - name: Install the runtime and SDK
+        run: |
+          flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          GNOME=$(sed -n "s/^runtime-version: *'\([^']*\)'.*/\1/p" "$MANIFEST")
+          flatpak install -y --noninteractive --or-update flathub "org.gnome.Platform//$GNOME" "org.gnome.Sdk//$GNOME"
+
+      - uses: actions/cache@v6
+        with:
+          path: .flatpak-builder
+          key: flatpak-builder-${{ matrix.arch }}-${{ hashFiles(env.MANIFEST) }}
+
+      - name: Build
+        run: |
+          flatpak-builder --disable-rofiles-fuse --force-clean --default-branch=stable \
+              --repo=repo build-dir "$MANIFEST"
+
+      - name: Check that everything is there
+        run: |
+          cd build-dir/files
+          test -x bin/diction && test -x bin/diction-search-provider && test -x bin/wl-paste
+          test -s share/diction/dictionaries/wordnet.dsl.dz
+          test -s share/diction/dictionaries/wordnet-LICENSE.txt
+          [ "$(gzip -dc < share/diction/dictionaries/wordnet.dsl.dz | grep -c '^happy$')" = 1 ]
+          [ "$(ls share/diction/themes | wc -l)" -gt 10 ]
+
+      - name: Flatpak bundle and tarball
+        run: |
+          mkdir -p out
+          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+              repo "out/Diction-$VER-${{ matrix.arch }}.flatpak" "$APP_ID" stable
+          # File names FlatPark's package looks for: don't rename.
+          tar -C build-dir --transform 's,^files,diction,S' \
+              --exclude=files/manifest.json --exclude=files/.ref --exclude=files/lib/debug \
+              --sort=name --owner=0 --group=0 --numeric-owner \
+              -czf "out/diction-$VER-${{ matrix.arch }}.tar.gz" files
+          ls -l out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: diction-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish the release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - name: Write the release notes
+        run: |
+          python3 - <<'EOF' > notes.md
+          import os, xml.etree.ElementTree as ET
+          release = ET.parse(os.environ["METAINFO"]).find("releases/release")
+          print("## What's new\n")
+          for part in release.find("description"):
+              if part.tag == "ul":
+                  print("\n".join("- " + " ".join(li.itertext()).strip() for li in part))
+              else:
+                  print(" ".join(part.itertext()).strip())
+              print()
+          print("## Downloads\n")
+          print("Most computers are x86_64; aarch64 is for ARM.\n")
+          print("- **Flatpak**: `flatpak install --user ./Diction-*.flatpak`")
+          print("- **diction-….tar.gz**: Diction's Flatpak files, for people who package it elsewhere.\n")
+          print("The bundled dictionary is made from [Open English WordNet](https://en-word.net/), "
+                "under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).")
+          EOF
+          cat notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" out/* --verify-tag \
+              --title "Diction ${GITHUB_REF_NAME#v}" --notes-file notes.md

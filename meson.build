@@ -4,7 +4,13 @@ project('diction', 'c',
   default_options: [ 'warning_level=2', 'c_std=gnu11', 'buildtype=debugoptimized' ],
 )
 
-add_project_arguments('-include', 'safe-fs.h', language: 'c')
+add_project_arguments(
+  '-include', 'safe-fs.h',
+  '-DDICTION_VERSION="@0@"'.format(meson.project_version()),
+  language: 'c'
+)
+
+src_inc = include_directories('src/app', 'src/core', 'src/formats', 'src/render')
 
 cc = meson.get_compiler('c')
 
@@ -27,49 +33,49 @@ sqlite3_dep = dependency('sqlite3')
 soup_dep = dependency('libsoup-3.0')
 
 engine_srcs = [
-  'src/splay-tree.c',
-  'src/flat-index.c',
-  'src/dict-cache.c',
-  'src/dict-chunked.c',
-  'src/dict-cache-builder.c',
-  'src/resource-reader.c',
-  'src/dict-mmap.c',
-  'src/dict-dsl.c',
-  'src/dict-loader.c',
-  'src/dict-fts-index.c',
-  'src/dict-mdx.c',
-  'src/dict-slob.c',
-  'src/dict-bgl.c',
-  'src/dict-ifo.c',
-  'src/dict-xdxf.c',
-  'src/ripemd128.c',
-  'src/search-utils.c',
-  'src/settings.c',
-  'src/langpair.c',
-  'src/dictzip.c',
-  'src/mdx-decompress.c',
-  'src/dict-dictd.c',
-  'src/text-utils.c',
-  'src/dict-sdict.c',
-  'src/dict-zim.c',
-  'src/dict-wiki.c',
-  'src/dict-dsl-scanner.c',
-  'src/dict-dsl-index.c',
-  'src/safe-fs.c'
+  'src/core/splay-tree.c',
+  'src/core/flat-index.c',
+  'src/core/dict-cache.c',
+  'src/core/dict-chunked.c',
+  'src/core/dict-cache-builder.c',
+  'src/core/resource-reader.c',
+  'src/core/dict-mmap.c',
+  'src/formats/dict-dsl.c',
+  'src/core/dict-loader.c',
+  'src/core/dict-fts-index.c',
+  'src/formats/dict-mdx.c',
+  'src/formats/dict-slob.c',
+  'src/formats/dict-bgl.c',
+  'src/formats/dict-ifo.c',
+  'src/formats/dict-xdxf.c',
+  'src/formats/ripemd128.c',
+  'src/core/search-utils.c',
+  'src/core/settings.c',
+  'src/core/langpair.c',
+  'src/formats/dictzip.c',
+  'src/formats/mdx-decompress.c',
+  'src/formats/dict-dictd.c',
+  'src/core/text-utils.c',
+  'src/formats/dict-sdict.c',
+  'src/formats/dict-zim.c',
+  'src/formats/dict-wiki.c',
+  'src/formats/dict-dsl-scanner.c',
+  'src/formats/dict-dsl-index.c',
+  'src/core/safe-fs.c'
 ]
 
 srcs = [
-  'src/main.c',
-  'src/audio-playback.c',
-  'src/dict-render.c',
-  'src/global-shortcut.c',
-  'src/settings-dialog.c',
-  'src/scan-popup.c',
-  'src/startup-splash.c',
-  'src/tray-icon.c',
-  'src/json-theme.c',
-  'src/theme-palette.c',
-  'src/dict-stardict-render.c'
+  'src/app/main.c',
+  'src/app/audio-playback.c',
+  'src/render/dict-render.c',
+  'src/app/global-shortcut.c',
+  'src/app/settings-dialog.c',
+  'src/app/scan-popup.c',
+  'src/app/startup-splash.c',
+  'src/app/tray-icon.c',
+  'src/render/json-theme.c',
+  'src/render/theme-palette.c',
+  'src/render/dict-stardict-render.c'
 ] + engine_srcs
 
 gnome = import('gnome')
@@ -80,15 +86,15 @@ search_provider_dbus = gnome.gdbus_codegen('search-provider-generated',
 )
 
 executable('diction-search-provider',
-  ['src/search-provider.c', search_provider_dbus] + engine_srcs,
-  include_directories: include_directories('src'),
+  ['src/app/search-provider.c', search_provider_dbus] + engine_srcs,
+  include_directories: src_inc,
   c_args: '-DDICTION_NO_GTK',
   dependencies: [ dependency('glib-2.0'), dependency('gio-unix-2.0'), gdk_pixbuf_dep, zlib_dep, json_dep, archive_dep, zstd_dep, lzma_dep, bz2_dep, lzo_dep, xml_dep, sqlite3_dep, soup_dep ],
   install: true
 )
 
 executable('diction', srcs,
-  include_directories: include_directories('src'),
+  include_directories: src_inc,
   dependencies: [ gtk_dep, adw_dep, webkit_dep, zlib_dep, json_dep, archive_dep, zstd_dep, lzma_dep, bz2_dep, lzo_dep, xml_dep, sqlite3_dep, soup_dep, meson.get_compiler('c').find_library('m', required: false) ],
   install: true,
 )
@@ -144,9 +150,19 @@ install_data(
   install_dir: join_paths(get_option('datadir'), 'icons', 'hicolor', 'scalable', 'actions')
 )
 
-# Install VSCode Themes
+# Color themes, in the format of VS Code
 install_subdir(
-  'vscode-themes',
+  'data/themes',
   install_dir: join_paths(get_option('datadir'), 'diction', 'themes'),
   strip_directory: true
 )
+
+# The bundled dictionary, made from the files of an Open English WordNet release
+if get_option('wordnet') != ''
+  custom_target('wordnet',
+    command: [find_program('tools/make-wordnet.py'), get_option('wordnet'), '@OUTPUT0@', '@OUTPUT1@'],
+    output: ['wordnet.dsl.dz', 'wordnet-LICENSE.txt'],
+    install: true,
+    install_dir: join_paths(get_option('datadir'), 'diction', 'dictionaries')
+  )
+endif

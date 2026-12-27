@@ -18,7 +18,7 @@ static JsonArray *json_child_array(JsonObject *obj, const char *name) {
 static char* wiki_http_get(const char *url, GError **error) {
     SoupSession *session = soup_session_new();
     soup_session_set_timeout(session, 15);
-    soup_session_set_user_agent(session, "Diction/0.1.0 (https://github.com/fastrizwaan/diction)");
+    soup_session_set_user_agent(session, "Diction/" DICTION_VERSION " (https://github.com/fastrizwaan/diction)");
 
     SoupMessage *msg = soup_message_new("GET", url);
     if (!msg) {

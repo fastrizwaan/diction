@@ -20,7 +20,7 @@ Instead of keeping the entire GTK4 UI loaded in the background (which wastes sys
 - `data/io.github.fastrizwaan.diction.search-provider.ini`: Placed in `~/.local/share/gnome-shell/search-providers/` to register the application with GNOME Shell.
 - `data/io.github.fastrizwaan.diction.SearchProvider.service.in`: A DBus service file that directs DBus to launch `@bindir@/diction-search-provider` when the service name is called.
 
-### DBus Methods (`src/search-provider.c`)
+### DBus Methods (`src/app/search-provider.c`)
 - **`GetInitialResultSet(terms)`**: 
   Concats the terms and performs a fast prefix scan on the loaded FlatIndex databases. Returns an array of string identifiers formatted as `dictionary_id::term`. Limit: 5 results.
 - **`GetSubsearchResultSet(previous, terms)`**: 

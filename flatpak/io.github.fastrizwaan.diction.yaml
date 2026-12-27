@@ -9,13 +9,13 @@ finish-args:
   - --socket=wayland
   - --socket=pulseaudio
   - --device=dri
+  # Wikipedia
   - --share=network
+  # Dictionary folders anywhere on the computer
   - --filesystem=host
-  - --talk-name=org.freedesktop.Notifications
+  # Tray icon
   - --talk-name=org.kde.StatusNotifierWatcher
   - --talk-name=org.freedesktop.StatusNotifierWatcher
-  - --own-name=io.github.fastrizwaan.diction
-  - --own-name=io.github.fastrizwaan.diction.SearchProvider
 modules:
   # wl-paste, used by --scan and the global scan shortcut
   - name: wl-clipboard
@@ -33,11 +33,21 @@ modules:
         commit: 67a7b937895bceec1ae5ccebb10216f63f70ca1b
   - name: diction
     buildsystem: meson
+    config-opts:
+      - -Dwordnet=/run/build/diction/oewn2026
     sources:
       - type: dir
         path: ..
         skip:
           - .git
           - build
+          - flatpak
           - goldendict-ng
+          - old-tests
           - test art of zim
+          - xdxf
+      # The bundled dictionary. The folder name gives the edition.
+      - type: archive
+        url: https://github.com/globalwordnet/english-wordnet/releases/download/2026-edition/english-wordnet-2026.zip
+        sha256: 8a53511788bc8c93192bb4abb27a9a0bc257cebe09bfece2a1f6b364d350fb20
+        dest: oewn2026

@@ -40,6 +40,13 @@ char* dict_cache_key_for(const char *original_path) {
     }
 
     char *versioned = g_strdup_printf("v%d:%s", DICT_CACHE_LAYOUT_VERSION, canonical);
+    /* Files that come in a Flatpak are all dated 1970, so their date never shows an update */
+    struct stat st;
+    if (stat(canonical, &st) == 0 && st.st_mtime <= 1) {
+        char *sized = g_strdup_printf("%s:%" G_GINT64_FORMAT, versioned, (gint64)st.st_size);
+        g_free(versioned);
+        versioned = sized;
+    }
     char *key = g_compute_checksum_for_string(G_CHECKSUM_SHA1, versioned, -1);
     g_free(versioned);
     g_free(canonical);

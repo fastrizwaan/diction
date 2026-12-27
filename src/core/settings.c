@@ -4,6 +4,7 @@
 #include <string.h>
 #include <errno.h>
 #include <glib.h>
+#include <zlib.h>
 #include <glib/gstdio.h>
 #include <gio/gio.h>
 #include "dict-mmap.h"
@@ -13,7 +14,7 @@
 
 static GPtrArray *settings_collect_mdx_companion_paths(const char *mdx_path);
 static gboolean ends_with_ci(const char *text, const char *suffix);
-static void settings_ensure_default_wikis(AppSettings *settings);
+static void settings_add_default_dictionaries(AppSettings *settings);
 
 
 char *settings_fallback_dictionary_name(const char *path) {
@@ -1103,7 +1104,7 @@ AppSettings* settings_load(void) {
     char *path = get_settings_file_path();
     if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
         g_free(path);
-        settings_ensure_default_wikis(settings);
+        settings_add_default_dictionaries(settings);
         return settings;
     }
 
@@ -1320,9 +1321,93 @@ AppSettings* settings_load(void) {
     g_object_unref(parser);
     g_free(path);
 
-    settings_ensure_default_wikis(settings);
+    settings_add_default_dictionaries(settings);
 
     return settings;
+}
+
+#define BUNDLED_DICTIONARIES_DIR "/diction/dictionaries/"
+
+/* The file name of a dictionary installed with Diction, else NULL. Only the end of the
+ * path counts: the start differs between packages (/app/share, /app/extra/diction/share). */
+static const char *bundled_dictionary_file(const char *path) {
+    const char *file = path ? g_strrstr(path, BUNDLED_DICTIONARIES_DIR) : NULL;
+    if (!file) return NULL;
+    file += strlen(BUNDLED_DICTIONARIES_DIR);
+    return ends_with_ci(file, ".dsl.dz") && !strchr(file, '/') ? file : NULL;
+}
+
+static void dict_config_move(AppSettings *settings, DictConfig *cfg, const char *path) {
+    char *id = settings_make_dictionary_id(path);
+    for (guint i = 0; i < settings->dictionary_groups->len; i++) {
+        DictGroup *grp = g_ptr_array_index(settings->dictionary_groups, i);
+        for (guint j = 0; j < grp->members->len; j++) {
+            if (g_strcmp0(g_ptr_array_index(grp->members, j), cfg->id) == 0) {
+                g_free(g_ptr_array_index(grp->members, j));
+                g_ptr_array_index(grp->members, j) = g_strdup(id);
+            }
+        }
+    }
+    g_free(cfg->id);
+    cfg->id = id;
+    g_free(cfg->path);
+    cfg->path = g_strdup(path);
+}
+
+/* From the #NAME line. Loading the dictionary would index it, before there is a window. */
+static char *read_bundled_dictionary_name(const char *path) {
+    char line[256] = "";
+    gzFile file = gzopen(path, "rb");
+    if (file) {
+        if (!gzgets(file, line, sizeof(line))) line[0] = '\0';
+        gzclose(file);
+    }
+    char *start = strstr(line, "#NAME \"");
+    char *end = start ? strchr(start + 7, '"') : NULL;
+    return end && g_utf8_validate(start, end - start, NULL)
+        ? g_strndup(start + 7, end - start - 7)
+        : settings_fallback_dictionary_name(path);
+}
+
+/* Lists the dictionaries that come with Diction, except those the user removed */
+static void settings_add_bundled_dictionaries(AppSettings *settings) {
+    const char *const *data_dirs = g_get_system_data_dirs();
+    gboolean modified = FALSE;
+
+    for (int i = 0; data_dirs[i]; i++) {
+        char *dir_path = g_build_filename(data_dirs[i], "diction", "dictionaries", NULL);
+        GDir *dir = g_dir_open(dir_path, 0, NULL);
+        const char *file;
+        while (dir && (file = g_dir_read_name(dir))) {
+            char *path = g_build_filename(dir_path, file, NULL);
+            gboolean listed = !bundled_dictionary_file(path);
+            for (guint j = 0; j < settings->ignored_dictionary_paths->len && !listed; j++) {
+                const char *ignored = g_ptr_array_index(settings->ignored_dictionary_paths, j);
+                listed = g_strcmp0(bundled_dictionary_file(ignored), file) == 0;
+            }
+            for (guint j = 0; j < settings->dictionaries->len && !listed; j++) {
+                DictConfig *cfg = g_ptr_array_index(settings->dictionaries, j);
+                listed = g_strcmp0(bundled_dictionary_file(cfg->path), file) == 0;
+                if (listed && !g_file_test(cfg->path, G_FILE_TEST_EXISTS)) {
+                    dict_config_move(settings, cfg, path);
+                    modified = TRUE;
+                }
+            }
+            if (!listed) {
+                char *name = read_bundled_dictionary_name(path);
+                g_ptr_array_add(settings->dictionaries, dict_config_new(name, path, "manual"));
+                g_free(name);
+                modified = TRUE;
+            }
+            g_free(path);
+        }
+        if (dir) g_dir_close(dir);
+        g_free(dir_path);
+    }
+
+    if (modified) {
+        settings_save(settings);
+    }
 }
 
 static void settings_ensure_default_wikis(AppSettings *settings) {
@@ -1412,6 +1497,11 @@ static void settings_ensure_default_wikis(AppSettings *settings) {
     if (modified) {
         settings_save(settings);
     }
+}
+
+static void settings_add_default_dictionaries(AppSettings *settings) {
+    settings_ensure_default_wikis(settings);
+    settings_add_bundled_dictionaries(settings);
 }
 
 void settings_save(AppSettings *settings) {
@@ -1902,8 +1992,8 @@ void settings_remove_dictionary(AppSettings *settings, const char *id) {
         if (strcmp(cfg->id, id) == 0) {
             char *managed_dir = get_dictionary_data_dir();
             gboolean managed_payload = path_is_inside_dir(cfg->path, managed_dir);
-            gboolean hidden_from_watch_dirs = settings_path_is_in_directory_list(settings, cfg->path) &&
-                                              !managed_payload;
+            gboolean hidden_from_watch_dirs = (settings_path_is_in_directory_list(settings, cfg->path) &&
+                                               !managed_payload) || bundled_dictionary_file(cfg->path);
             gboolean delete_payload = managed_payload &&
                                       (g_strcmp0(cfg->source, "manual") == 0 ||
                                        g_strcmp0(cfg->source, "imported") == 0);

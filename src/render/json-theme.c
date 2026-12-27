@@ -352,10 +352,6 @@ void json_theme_manager_init(void) {
     scan_theme_dir(cwd_data_themes);
     g_free(cwd_data_themes);
 
-    char *cwd_vscode_themes = g_build_filename("vscode-themes", NULL);
-    scan_theme_dir(cwd_vscode_themes);
-    g_free(cwd_vscode_themes);
-
     /* 2. User directory */
     char *userdir = g_build_filename(g_get_user_data_dir(), "diction", "themes", NULL);
     scan_theme_dir(userdir);

@@ -1,9 +1,6 @@
-#!/bin/bash
-#flatpak-builder --user --install --force-clean build-dir io.github.fastrizwaan.diction.yaml
-flatpak-builder \
-  --force-clean \
-  --disable-rofiles-fuse \
-  --user \
-  --install \
-  build-dir io.github.fastrizwaan.diction.yaml
-
+#!/bin/sh
+# Builds the Flatpak from this folder's sources and installs it for this user.
+set -e
+cd "$(dirname "$0")"
+flatpak-builder --user --install --force-clean --disable-rofiles-fuse \
+    build-dir io.github.fastrizwaan.diction.yaml

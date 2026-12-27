@@ -4,7 +4,7 @@ Diction's rendering engine is responsible for taking raw dictionary data (which 
 
 ## General Rendering Architecture
 
-Regardless of the source dictionary format, every definition passes through a unified rendering pipeline in `src/dict-render.c`. 
+Regardless of the source dictionary format, every definition passes through a unified rendering pipeline in `src/render/dict-render.c`. 
 
 ```text
 [Raw Byte Payload (offset + length)]

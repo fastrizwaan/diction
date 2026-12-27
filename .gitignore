@@ -1,31 +1,19 @@
-flatpak/.flatpak-builder
-flatpak/repo
-flatpak/build-dir
-.flatpak-builder
-flatpak/*.flatpak
-
-.codegpt
-
-src/__pycache__
-build
-diction.egg-info
-src/diction.egg-info
-test
-epubreader
-__pycache__
-wordbook
-goldendict-ng
-test*
-diction
-ViTE
-.codex
-build build-codex build.sh
-build*
-tmp*
-temp*
-mdx_langpair
-mdx
+# Builds
+/build*/
+/builddir/
+/flatpak/build-dir/
+/flatpak/repo/
+.flatpak-builder/
+*.flatpak
 *.log
-stardict
-dsl-dict
-XDXF-dicts
+__pycache__/
+
+# Local files: other projects' code, test dictionaries, old experiments
+/goldendict-ng/
+/xdxf/
+/test art of zim/
+/old-tests/
+/tmp*
+/temp*
+.codex
+.codegpt

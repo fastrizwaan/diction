@@ -118,6 +118,7 @@ static gboolean opened_from_argument = FALSE;
 /* Generation of the running load, or -1 */
 static gint active_load_generation = -1;
 static gboolean startup_random_word_pending = FALSE;
+static gboolean random_word_in_progress = FALSE;
 static gboolean prevent_startup_random_word = FALSE;
 
 /* --search/--scan received before the main window exists (splash still up).
@@ -251,6 +252,20 @@ static void render_idle_page_to_webview(WebKitWebView *target_wv,
     webkit_web_view_load_html(target_wv, html, "file:///");
     g_free(html);
     g_free(escaped_title);
+}
+
+/* A spinner, with the word being looked up if it is known */
+static void render_loading_page_to_webview(WebKitWebView *target_wv, const char *word) {
+    char *escaped_word = word && *word ? safe_markup_escape_n(word, -1) : NULL;
+    char *message = g_strdup_printf(
+        "<style>@keyframes diction-spin { to { transform: rotate(360deg); } }</style>"
+        "<div class='diction-loading' style='width: 32px; height: 32px; margin: 0 auto 12px auto; box-sizing: border-box; "
+        "border: 3px solid currentColor; border-top-color: transparent; border-radius: 50%%; "
+        "animation: diction-spin 0.9s linear infinite;'></div>%s",
+        escaped_word ? escaped_word : "");
+    render_idle_page_to_webview(target_wv, word ? "Looking up" : "Picking a random word", message);
+    g_free(message);
+    g_free(escaped_word);
 }
 
 
@@ -3733,6 +3748,8 @@ typedef struct {
     gboolean is_sidebar_click;
     guint serial;
     ExactSearch search;
+    guint loading_source_id; /* shows the spinner if the search takes a while */
+    gboolean loading_shown;
 
     /* Outputs */
     int found_count;
@@ -3807,11 +3824,22 @@ static void search_webview_task_thread(GTask *task, gpointer source_object, gpoi
     g_task_return_boolean(task, TRUE);
 }
 
+static gboolean show_loading_page(gpointer user_data) {
+    AsyncSearchData *data = user_data;
+    data->loading_source_id = 0;
+    if (data->serial == GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(data->target_wv), "search-serial"))) {
+        data->loading_shown = TRUE;
+        render_loading_page_to_webview(data->target_wv, data->query_raw);
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static void on_search_webview_task_ready(GObject *source_object, GAsyncResult *res, gpointer user_data) {
     (void)source_object;
     (void)user_data;
     GTask *task = G_TASK(res);
     AsyncSearchData *data = g_task_get_task_data(task);
+    g_clear_handle_id(&data->loading_source_id, g_source_remove);
 
     /* A newer search for this tab has started; its result counts */
     if (data->serial != GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(data->target_wv), "search-serial"))) {
@@ -3840,7 +3868,7 @@ static void on_search_webview_task_ready(GObject *source_object, GAsyncResult *r
             push_to_nav_history(data->query_raw, data->current_search_query, data->is_fts_tab);
         }
     } else {
-        if (!data->is_sidebar_click) {
+        if (!data->is_sidebar_click || data->loading_shown) { /* the spinner must not stay */
             queue_fts_highlight_for_web_view(data->target_wv, NULL);
             set_tab_metadata(data->target_wv, data->query_raw, "No Match", 1);
             char *escaped_query = safe_markup_escape_n(data->query_raw, -1);
@@ -3921,6 +3949,7 @@ static void dispatch_async_webview_search(const char *query_raw, WebKitWebView *
 
     GTask *task = g_task_new(NULL, NULL, on_search_webview_task_ready, NULL);
     g_task_set_task_data(task, data, (GDestroyNotify)async_search_data_free);
+    data->loading_source_id = g_timeout_add(300, show_loading_page, data);
     g_task_run_in_thread(task, search_webview_task_thread);
     g_object_unref(task);
 }
@@ -4087,7 +4116,9 @@ static void on_search_changed(GtkEditable *entry, gpointer user_data) {
     }
 
     if (!query || strlen(query) == 0) {
-        execute_search_now();
+        /* Replacing the text empties the entry first, so wait for what follows */
+        if (search_execute_source_id != 0) g_source_remove(search_execute_source_id);
+        search_execute_source_id = g_idle_add(run_debounced_search, NULL);
         return;
     }
 
@@ -4095,8 +4126,6 @@ static void on_search_changed(GtkEditable *entry, gpointer user_data) {
 }
 
 static gboolean on_random_word_found_idle(gpointer user_data);
-
-static gboolean random_word_in_progress = FALSE;
 
 typedef struct {
     char *word;
@@ -4118,6 +4147,8 @@ static gboolean on_random_word_found_idle(gpointer user_data) {
         }
 
         execute_search_now_for_query(id->clean_hw, TRUE);
+    } else if (!id->clean_hw && text_now && !*text_now) {
+        render_idle_page_to_webview(get_current_web_view(), "Diction", "Start typing to search...");
     }
     g_free(id->word);
     g_free(id->clean_hw);
@@ -4203,6 +4234,7 @@ static void on_random_clicked(GtkButton *btn, gpointer user_data) {
     RandomWordIdleData *id = g_new0(RandomWordIdleData, 1);
     id->entries = build_search_entry_list();
     id->text_before = g_strdup(gtk_editable_get_text(GTK_EDITABLE(search_entry)));
+    if (!*id->text_before) render_loading_page_to_webview(get_current_web_view(), NULL);
     /* Launch background thread to avoid UI freeze during I/O */
     g_thread_unref(g_thread_new("random-word-picker", random_word_thread_worker, id));
 }
@@ -4275,6 +4307,8 @@ static void refresh_search_results(void) {
 
             if (query && *query) {
                 render_query_to_webview(query, wv, FALSE);
+            } else if (random_word_in_progress && page == selected_page) {
+                render_loading_page_to_webview(wv, NULL);
             } else {
                 render_idle_page_to_webview(wv, "Diction", "Start typing to search...");
             }

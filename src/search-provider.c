@@ -125,6 +125,34 @@ static void load_dictionaries(void) {
     }
 }
 
+// DSL markup reduced to escaped text: no [tags], {{comments}} or media names
+static char* strip_dsl_markup(const char *dsl) {
+    GString *out = g_string_new(NULL);
+    for (const char *p = dsl; *p; p++) {
+        if (*p == '\\' && p[1]) {
+            p++;
+        } else if (g_str_has_prefix(p, "[s]") || g_str_has_prefix(p, "{{")) {
+            const char *close = *p == '[' ? "[/s]" : "}}";
+            const char *end = strstr(p, close);
+            if (!end) break;
+            p = end + strlen(close) - 1;
+            continue;
+        } else if (*p == '[') {
+            const char *end = strchr(p, ']');
+            if (!end) break;
+            p = end;
+            continue;
+        } else if (g_str_has_prefix(p, "<<") || g_str_has_prefix(p, ">>")) {
+            p++;
+            continue;
+        }
+        if (*p == '<') g_string_append(out, "&lt;");
+        else if (*p == '&') g_string_append(out, "&amp;");
+        else g_string_append_c(out, *p);
+    }
+    return g_string_free(out, FALSE);
+}
+
 // Plain text of a definition for the snippet description, cut at a character
 // boundary: D-Bus only accepts valid UTF-8.
 static char* create_snippet(const char *html_def, size_t max_len) {
@@ -251,7 +279,9 @@ static gboolean handle_get_result_metas(
                                 size_t def_len = 0;
                                 const char *def = dict_get_definition(curr->dict, entry, &def_len, &to_free);
                                 if (def) {
-                                    clean_snippet = create_snippet(def, 150);
+                                    char *text = curr->format == DICT_FORMAT_DSL ? strip_dsl_markup(def) : NULL;
+                                    clean_snippet = create_snippet(text ? text : def, 150);
+                                    g_free(text);
                                     snippet = clean_snippet;
                                 }
                             }

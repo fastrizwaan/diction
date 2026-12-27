@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <errno.h>
+#include <utime.h>
 
 /* Rows between COMMIT cycles during indexing */
 #define FTS_BATCH_SIZE 500
@@ -105,6 +106,7 @@ struct DictFtsBuilder {
     sqlite3_stmt *insert_stmt;
     char         *db_path;   /* final destination */
     char         *tmp_path;  /* written here, renamed on finish */
+    char         *hw_path;   /* headword index the rows refer to */
     guint         batch_count;
     gboolean      in_txn;
 };
@@ -178,6 +180,7 @@ DictFtsBuilder* dict_fts_builder_new(const char *dict_path, GError **err)
     b->insert_stmt = stmt;
     b->db_path     = db_path;
     b->tmp_path    = tmp_path;
+    b->hw_path     = dict_hw_index_path_for(dict_path);
     b->batch_count = 0;
     b->in_txn      = FALSE;
 
@@ -259,11 +262,19 @@ gboolean dict_fts_builder_finish(DictFtsBuilder *b, GError **err)
             g_set_error(err, G_IO_ERROR, G_IO_ERROR_FAILED,
                         "FTS rename failed: %s", g_strerror(errno));
         g_unlink(b->tmp_path);
-        g_free(b->db_path); g_free(b->tmp_path); g_free(b);
+        g_free(b->db_path); g_free(b->tmp_path); g_free(b->hw_path); g_free(b);
         return FALSE;
     }
 
-    g_free(b->db_path); g_free(b->tmp_path); g_free(b);
+    /* A dictionary dated in the future must not make this look outdated. */
+    GStatBuf hw_st, fts_st;
+    if (g_stat(b->hw_path, &hw_st) == 0 && g_stat(b->db_path, &fts_st) == 0 &&
+        fts_st.st_mtime < hw_st.st_mtime) {
+        struct utimbuf times = { .actime = hw_st.st_mtime, .modtime = hw_st.st_mtime };
+        g_utime(b->db_path, &times);
+    }
+
+    g_free(b->db_path); g_free(b->tmp_path); g_free(b->hw_path); g_free(b);
     return TRUE;
 }
 
@@ -274,7 +285,7 @@ void dict_fts_builder_abort(DictFtsBuilder *b)
     if (b->insert_stmt) sqlite3_finalize(b->insert_stmt);
     if (b->db)          sqlite3_close(b->db);
     if (b->tmp_path)    g_unlink(b->tmp_path);
-    g_free(b->db_path); g_free(b->tmp_path); g_free(b);
+    g_free(b->db_path); g_free(b->tmp_path); g_free(b->hw_path); g_free(b);
 }
 
 /* ------------------------------------------------------------------ */

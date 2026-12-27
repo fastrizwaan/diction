@@ -126,38 +126,19 @@ static void load_dictionaries(void) {
     }
 }
 
-// Helper to strip HTML tags for snippet description
+// Plain text of a definition for the snippet description, cut at a character
+// boundary: D-Bus only accepts valid UTF-8.
 static char* create_snippet(const char *html_def, size_t max_len) {
-    if (!html_def) return g_strdup("");
-    
-    char *clean = g_malloc(strlen(html_def) + 1);
-    char *dst = clean;
-    const char *src = html_def;
-    gboolean in_tag = FALSE;
-    
-    while (*src) {
-        if (*src == '<') in_tag = TRUE;
-        else if (*src == '>') in_tag = FALSE;
-        else if (!in_tag) {
-            if (*src == '\n' || *src == '\r' || *src == '\t') {
-                *dst++ = ' ';
-            } else {
-                *dst++ = *src;
-            }
-        }
-        src++;
-    }
-    *dst = '\0';
-    
-    g_strstrip(clean);
-    
+    char *clean = text_from_html(html_def);
+    g_strdelimit(clean, "\n\r\t", ' ');
+
     if (strlen(clean) > max_len) {
-        clean[max_len - 3] = '.';
-        clean[max_len - 2] = '.';
-        clean[max_len - 1] = '.';
-        clean[max_len] = '\0';
+        char *cut = g_utf8_find_prev_char(clean, clean + max_len - 2);
+        if (cut) *cut = '\0';
+        char *shortened = g_strconcat(clean, "...", NULL);
+        g_free(clean);
+        clean = shortened;
     }
-    
     return clean;
 }
 

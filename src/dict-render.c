@@ -1,4 +1,5 @@
 #include "dict-render.h"
+#include "text-utils.h"
 #include "theme-palette.h"
 #include "resource-reader.h"
 #include <stdio.h>
@@ -1813,78 +1814,6 @@ static char* process_html_srcset_attribute(const char *tag, const char *resource
     return result;
 }
 
-static char *unescape_xml_entities(const char *text) {
-    if (!text) {
-        return NULL;
-    }
-
-    GString *out = g_string_new("");
-    const char *p = text;
-
-    while (*p) {
-        if (*p != '&') {
-            g_string_append_c(out, *p++);
-            continue;
-        }
-
-        const char *semi = strchr(p, ';');
-        if (!semi) {
-            g_string_append_c(out, *p++);
-            continue;
-        }
-
-        size_t entity_len = semi - p + 1;
-        if (g_str_has_prefix(p, "&lt;")) {
-            g_string_append_c(out, '<');
-        } else if (g_str_has_prefix(p, "&gt;")) {
-            g_string_append_c(out, '>');
-        } else if (g_str_has_prefix(p, "&amp;")) {
-            g_string_append_c(out, '&');
-        } else if (g_str_has_prefix(p, "&quot;")) {
-            g_string_append_c(out, '"');
-        } else if (g_str_has_prefix(p, "&apos;")) {
-            g_string_append_c(out, '\'');
-        } else if (entity_len >= 4 && p[1] == '#') {
-            guint32 codepoint = 0;
-            gboolean ok = FALSE;
-
-            if ((p[2] == 'x' || p[2] == 'X') && entity_len > 4) {
-                char *digits = g_strndup(p + 3, entity_len - 4);
-                if (digits && *digits) {
-                    char *endptr = NULL;
-                    unsigned long parsed = strtoul(digits, &endptr, 16);
-                    ok = endptr && *endptr == '\0' && g_unichar_validate((gunichar)parsed);
-                    codepoint = (guint32)parsed;
-                }
-                g_free(digits);
-            } else {
-                char *digits = g_strndup(p + 2, entity_len - 3);
-                if (digits && *digits) {
-                    char *endptr = NULL;
-                    unsigned long parsed = strtoul(digits, &endptr, 10);
-                    ok = endptr && *endptr == '\0' && g_unichar_validate((gunichar)parsed);
-                    codepoint = (guint32)parsed;
-                }
-                g_free(digits);
-            }
-
-            if (ok) {
-                char utf8[7] = {0};
-                int n = g_unichar_to_utf8((gunichar)codepoint, utf8);
-                g_string_append_len(out, utf8, n);
-            } else {
-                g_string_append_len(out, p, entity_len);
-            }
-        } else {
-            g_string_append_len(out, p, entity_len);
-        }
-
-        p = semi + 1;
-    }
-
-    return g_string_free(out, FALSE);
-}
-
 static char *substitute_mdx_stylesheet(const char *text, size_t length, const char *stylesheet_blob, size_t *out_length) {
     char *copy = g_strndup(text ? text : "", length);
     if (!copy) {
@@ -1905,8 +1834,8 @@ static char *substitute_mdx_stylesheet(const char *text, size_t length, const ch
         }
         for (guint i = 0; i + 2 < filtered->len; i += 3) {
             char **pair = g_new0(char *, 3);
-            pair[0] = unescape_xml_entities((const char *)g_ptr_array_index(filtered, i + 1));
-            pair[1] = unescape_xml_entities((const char *)g_ptr_array_index(filtered, i + 2));
+            pair[0] = text_unescape_entities((const char *)g_ptr_array_index(filtered, i + 1));
+            pair[1] = text_unescape_entities((const char *)g_ptr_array_index(filtered, i + 2));
             g_hash_table_insert(styles, GINT_TO_POINTER(atoi((const char *)g_ptr_array_index(filtered, i))), pair);
         }
     }
@@ -2061,7 +1990,7 @@ static char *finalize_placeholder_dict_links(char *html) {
 
         char *inner_html = g_strndup(inner_start, close - inner_start);
         char *plain = strip_html_tags_to_text(inner_html);
-        char *target_raw = unescape_xml_entities(plain);
+        char *target_raw = text_unescape_entities(plain);
         char *target = normalize_headword_for_link_target(target_raw);
         g_strstrip(target);
 

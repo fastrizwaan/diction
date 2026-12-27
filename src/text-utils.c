@@ -1,4 +1,7 @@
+#include <stdlib.h>
 #include "text-utils.h"
+#include <glib.h>
+#include <string.h>
 
 size_t convert_utf16le_to_utf8(const unsigned char *in_buf, size_t in_len, unsigned char *out_buf, uint32_t *offset_map) {
     size_t in = 0, out = 0;
@@ -74,4 +77,98 @@ size_t convert_utf16be_to_utf8(const unsigned char *in_buf, size_t in_len, unsig
         }
     }
     return out;
+}
+
+char *text_unescape_entities(const char *text) {
+    if (!text) {
+        return NULL;
+    }
+
+    GString *out = g_string_new("");
+    const char *p = text;
+
+    while (*p) {
+        if (*p != '&') {
+            g_string_append_c(out, *p++);
+            continue;
+        }
+
+        const char *semi = strchr(p, ';');
+        if (!semi) {
+            g_string_append_c(out, *p++);
+            continue;
+        }
+
+        size_t entity_len = semi - p + 1;
+        if (g_str_has_prefix(p, "&lt;")) {
+            g_string_append_c(out, '<');
+        } else if (g_str_has_prefix(p, "&gt;")) {
+            g_string_append_c(out, '>');
+        } else if (g_str_has_prefix(p, "&amp;")) {
+            g_string_append_c(out, '&');
+        } else if (g_str_has_prefix(p, "&quot;")) {
+            g_string_append_c(out, '"');
+        } else if (g_str_has_prefix(p, "&apos;")) {
+            g_string_append_c(out, '\'');
+        } else if (entity_len >= 4 && p[1] == '#') {
+            guint32 codepoint = 0;
+            gboolean ok = FALSE;
+
+            if ((p[2] == 'x' || p[2] == 'X') && entity_len > 4) {
+                char *digits = g_strndup(p + 3, entity_len - 4);
+                if (digits && *digits) {
+                    char *endptr = NULL;
+                    unsigned long parsed = strtoul(digits, &endptr, 16);
+                    ok = endptr && *endptr == '\0' && g_unichar_validate((gunichar)parsed);
+                    codepoint = (guint32)parsed;
+                }
+                g_free(digits);
+            } else {
+                char *digits = g_strndup(p + 2, entity_len - 3);
+                if (digits && *digits) {
+                    char *endptr = NULL;
+                    unsigned long parsed = strtoul(digits, &endptr, 10);
+                    ok = endptr && *endptr == '\0' && g_unichar_validate((gunichar)parsed);
+                    codepoint = (guint32)parsed;
+                }
+                g_free(digits);
+            }
+
+            if (ok) {
+                char utf8[7] = {0};
+                int n = g_unichar_to_utf8((gunichar)codepoint, utf8);
+                g_string_append_len(out, utf8, n);
+            } else {
+                g_string_append_len(out, p, entity_len);
+            }
+        } else {
+            g_string_append_len(out, p, entity_len);
+        }
+
+        p = semi + 1;
+    }
+
+    return g_string_free(out, FALSE);
+}
+
+char *text_from_html(const char *html) {
+    static const char *const rules[][2] = {
+        { "<(style|script)\\b[^>]*>.*?</\\1\\s*>", "" },
+        { "<br\\b[^>]*>|</?(div|p|li|tr|h[1-6])\\b[^>]*>", "\n" },
+        { "<[^>]*>", "" },
+        { "[ \\t]*\\n\\s*", "\n" },
+    };
+    char *text = g_utf8_make_valid(html ? html : "", -1); /* GRegex needs valid UTF-8 */
+    for (size_t i = 0; i < G_N_ELEMENTS(rules); i++) {
+        GRegex *regex = g_regex_new(rules[i][0], G_REGEX_CASELESS | G_REGEX_DOTALL, 0, NULL);
+        char *next = regex ? g_regex_replace_literal(regex, text, -1, 0, rules[i][1], 0, NULL) : NULL;
+        if (next) {
+            g_free(text);
+            text = next;
+        }
+        if (regex) g_regex_unref(regex);
+    }
+    char *plain = text_unescape_entities(text);
+    g_free(text);
+    return g_strstrip(plain);
 }

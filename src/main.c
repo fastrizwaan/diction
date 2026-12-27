@@ -12,6 +12,7 @@
 #include "dict-loader.h"
 #include "dict-cache.h"
 #include "dict-render.h"
+#include "text-utils.h"
 #include "theme-palette.h"
 #include "global-shortcut.h"
 #include "settings.h"
@@ -6888,12 +6889,9 @@ static int run_cli_search(const char *query, const char *in_dict) {
 
             char *rendered = render_entry_def_to_html(e, pos, NULL, 0, "default", "diction", NULL);
             if (rendered) {
-                /* Simple HTML tag stripping for CLI */
-                GRegex *regex = g_regex_new("<[^>]*>", 0, 0, NULL);
-                char *stripped = g_regex_replace(regex, rendered, -1, 0, "", 0, NULL);
-                g_print("%s\n", stripped);
-                g_free(stripped);
-                g_regex_unref(regex);
+                char *plain = text_from_html(rendered);
+                g_print("%s\n", plain);
+                g_free(plain);
                 g_free(rendered);
             }
             

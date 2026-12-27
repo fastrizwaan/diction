@@ -199,6 +199,36 @@ static void append_html_escaped_text(GString *out, const char *data, size_t size
     }
 }
 
+/* WordNet data ('n') is a small XML vocabulary: <type>, <wordgroup>, <word>
+ * and <gloss>. Text inside it is already escaped. */
+static void append_wordnet_html(GString *out, const char *data, size_t size) {
+    static const struct { const char *tag, *html; } map[] = {
+        { "</word><word>", ", " },
+        { "<type>", "<i>" },      { "</type>", "</i> " },
+        { "<wordgroup>", "<b>" }, { "</wordgroup>", "</b>" },
+        { "<word>", "" },         { "</word>", "" },
+        { "<gloss>", "<div>" },   { "</gloss>", "</div>" },
+    };
+    for (size_t i = 0; i < size; ) {
+        size_t skip = 0;
+        if (data[i] == '<') {
+            for (size_t k = 0; k < G_N_ELEMENTS(map); k++) {
+                size_t len = strlen(map[k].tag);
+                if (len <= size - i && memcmp(data + i, map[k].tag, len) == 0) {
+                    g_string_append(out, map[k].html);
+                    skip = len;
+                    break;
+                }
+            }
+        }
+        if (skip == 0) {
+            g_string_append_c(out, data[i]);
+            skip = 1;
+        }
+        i += skip;
+    }
+}
+
 static void append_stardict_resource_html(GString *article, char type, const char *data, size_t size) {
     while (size > 0 && data[size - 1] == '\0') {
         size--;
@@ -217,7 +247,13 @@ static void append_stardict_resource_html(GString *article, char type, const cha
         case 'w':
             append_html_escaped_text(article, data, size);
             break;
+        case 'n':
+            append_wordnet_html(article, data, size);
+            break;
         default:
+            if (isupper((unsigned char)type)) {
+                break; /* embedded sound or picture data, not text */
+            }
             append_html_escaped_text(article, data, size);
             break;
     }

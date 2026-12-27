@@ -17,6 +17,7 @@ static JsonArray *json_child_array(JsonObject *obj, const char *name) {
 
 static char* wiki_http_get(const char *url, GError **error) {
     SoupSession *session = soup_session_new();
+    soup_session_set_timeout(session, 15);
     soup_session_set_user_agent(session, "Diction/0.1.0 (https://github.com/fastrizwaan/diction)");
 
     SoupMessage *msg = soup_message_new("GET", url);
@@ -118,7 +119,9 @@ GList* wiki_prefix_search(DictMmap *dict, const char *prefix, GError **error) {
                 if (ap_array) {
                     for (guint i = 0; i < json_array_get_length(ap_array); i++) {
                         JsonObject *page_obj = json_array_get_object_element(ap_array, i);
-                        const char *title = json_object_get_string_member(page_obj, "title");
+                        const char *title = page_obj
+                            ? json_object_get_string_member_with_default(page_obj, "title", NULL)
+                            : NULL;
                         if (title) {
                             results = g_list_append(results, g_strdup(title));
                         }

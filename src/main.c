@@ -28,8 +28,6 @@ static DictEntry *active_entry = NULL;
 static AdwTabView *tab_view = NULL;
 
 static volatile gint loader_generation = 0;
-static GMutex loader_cancel_mutex;
-static GCancellable *loader_cancellable = NULL;
 GMutex dict_loader_mutex;
 
 
@@ -113,7 +111,12 @@ static WebKitUserStyleSheet *font_user_stylesheet = NULL; /* current injected fo
 static GtkWindow *main_window = NULL;
 static void app_show_window(void);
 static gboolean dictionary_loading_in_progress = FALSE;
-static gint64 rescan_suppress_until = 0;
+/* Dictionaries that were opened, successfully or not */
+static GHashTable *load_attempted_paths = NULL;
+/* The dictionary came from the command line and is not in the settings */
+static gboolean opened_from_argument = FALSE;
+/* Generation of the running load, or -1 */
+static gint active_load_generation = -1;
 static gboolean startup_random_word_pending = FALSE;
 static gboolean prevent_startup_random_word = FALSE;
 
@@ -161,11 +164,6 @@ static GtkCssProvider *dynamic_theme_provider = NULL;
 /* Request cancellation of the current loader generation (called from UI). */
 void request_loader_cancel(void) {
     g_atomic_int_inc(&loader_generation);
-    g_mutex_lock(&loader_cancel_mutex);
-    if (loader_cancellable) {
-        g_cancellable_cancel(loader_cancellable);
-    }
-    g_mutex_unlock(&loader_cancel_mutex);
 }
 
 /* Safely produce a markup-escaped UTF-8 string from possibly-binary input.
@@ -550,6 +548,7 @@ static void set_related_rows(GPtrArray *labels, GPtrArray *payloads) {
         if (pos != GTK_INVALID_LIST_POSITION) {
             GtkStringObject *obj = g_list_model_get_item(G_LIST_MODEL(related_string_list), pos);
             if (obj) selected_text = g_strdup(gtk_string_object_get_string(obj));
+            g_clear_object(&obj);
         }
     }
 
@@ -563,20 +562,19 @@ static void set_related_rows(GPtrArray *labels, GPtrArray *payloads) {
     for (guint i = 0; i < labels->len; i++) {
         items[i] = g_ptr_array_index(labels, i);
     }
-    gtk_string_list_splice(related_string_list, 0, 0, (const char * const *)items);
-    g_free(items);
-
+    /* Rows are bound as soon as the list changes, so their data goes first */
     for (guint i = 0; i < payloads->len; i++) {
         g_ptr_array_add(related_row_payloads, g_ptr_array_index(payloads, i));
     }
     g_ptr_array_set_free_func(payloads, NULL);
     g_ptr_array_set_size(payloads, 0);
+    gtk_string_list_splice(related_string_list, 0, 0, (const char * const *)items);
+    g_free(items);
 
     /* Restore selection and hw-selected highlight if the word is still in the new list */
     if (selected_text && related_selection_model) {
         for (guint i = 0; i < g_list_model_get_n_items(G_LIST_MODEL(related_string_list)); i++) {
-            GtkStringObject *obj = g_list_model_get_item(G_LIST_MODEL(related_string_list), i);
-            if (obj && g_strcmp0(gtk_string_object_get_string(obj), selected_text) == 0) {
+            if (g_strcmp0(gtk_string_list_get_string(related_string_list, i), selected_text) == 0) {
                 gtk_single_selection_set_selected(related_selection_model, i);
                 related_activated_pos = i;
                 update_listview_hw_selected(related_list_view, i);
@@ -597,14 +595,14 @@ static void append_related_rows(GPtrArray *labels, GPtrArray *payloads) {
     for (guint i = 0; i < labels->len; i++) {
         items[i] = g_ptr_array_index(labels, i);
     }
-    gtk_string_list_splice(related_string_list, start, 0, (const char * const *)items);
-    g_free(items);
-
+    /* Rows are bound as soon as the list changes, so their data goes first */
     for (guint i = 0; i < payloads->len; i++) {
         g_ptr_array_add(related_row_payloads, g_ptr_array_index(payloads, i));
     }
     g_ptr_array_set_free_func(payloads, NULL);
     g_ptr_array_set_size(payloads, 0);
+    gtk_string_list_splice(related_string_list, start, 0, (const char * const *)items);
+    g_free(items);
 }
 
 static gboolean related_payload_matches_word(RelatedRowPayload *payload, const char *word) {
@@ -659,6 +657,7 @@ static void set_sidebar_list_rows(SidebarListView *sidebar, GPtrArray *labels, G
         if (pos != GTK_INVALID_LIST_POSITION) {
             GtkStringObject *obj = g_list_model_get_item(G_LIST_MODEL(sidebar->string_list), pos);
             if (obj) selected_text = g_strdup(gtk_string_object_get_string(obj));
+            g_clear_object(&obj);
         }
     }
 
@@ -684,9 +683,10 @@ static void set_sidebar_list_rows(SidebarListView *sidebar, GPtrArray *labels, G
     /* Restore selection if the item is still in the new list */
     if (selected_text && sidebar->selection_model) {
         for (guint i = 0; i < g_list_model_get_n_items(G_LIST_MODEL(sidebar->string_list)); i++) {
-            GtkStringObject *obj = g_list_model_get_item(G_LIST_MODEL(sidebar->string_list), i);
-            if (obj && g_strcmp0(gtk_string_object_get_string(obj), selected_text) == 0) {
+            if (g_strcmp0(gtk_string_list_get_string(sidebar->string_list, i), selected_text) == 0) {
                 gtk_single_selection_set_selected(sidebar->selection_model, i);
+                sidebar->activated_pos = i;
+                update_listview_hw_selected(sidebar->list_view, i);
                 break;
             }
         }
@@ -700,22 +700,6 @@ static SidebarRowPayload *sidebar_payload_at(SidebarListView *sidebar, guint pos
     }
     return g_ptr_array_index(sidebar->payloads, position);
 }
-
-#if 0
-static gboolean sidebar_list_select_payload(SidebarListView *sidebar, SidebarRowPayload *target) {
-    if (!sidebar || !sidebar->selection_model || !sidebar->payloads) {
-        return FALSE;
-    }
-    for (guint i = 0; i < sidebar->payloads->len; i++) {
-        if (g_ptr_array_index(sidebar->payloads, i) == target) {
-            gtk_single_selection_set_selected(sidebar->selection_model, i);
-            return TRUE;
-        }
-    }
-    gtk_single_selection_set_selected(sidebar->selection_model, GTK_INVALID_LIST_POSITION);
-    return FALSE;
-}
-#endif
 
 static GtkWidget *sidebar_list_item_make_label(void) {
     GtkWidget *label = gtk_label_new("");
@@ -770,7 +754,7 @@ static void on_row_box_enter(GtkEventControllerMotion *ctrl, double x, double y,
         gtk_widget_add_css_class(box, "hw-hovered");
     /* Show star button on hover */
     GtkWidget *star_btn = gtk_widget_get_last_child(box);
-    if (star_btn && GTK_IS_BUTTON(star_btn))
+    if (star_btn && GTK_IS_BUTTON(star_btn) && g_object_get_data(G_OBJECT(star_btn), "is-word"))
         gtk_widget_set_visible(star_btn, TRUE);
 }
 
@@ -827,6 +811,28 @@ static void sidebar_list_item_setup(GtkSignalListItemFactory *factory, GtkListIt
     gtk_list_item_set_child(item, box);
 }
 
+/* Shows the icon of a dictionary, or an emoji for its format */
+static void set_dict_row_icon(SidebarRowPayload *payload, GtkWidget *icon, GtkWidget *emoji_lbl) {
+    gboolean is_dict = payload && payload->type == SIDEBAR_ROW_DICT;
+    gboolean has_icon = is_dict && payload->icon_path;
+    gboolean has_emoji = is_dict && !has_icon && payload->dict_entry;
+    if (has_icon) {
+        gtk_image_set_from_file(GTK_IMAGE(icon), payload->icon_path);
+        gtk_image_set_pixel_size(GTK_IMAGE(icon), 16);
+    }
+    if (has_emoji) {
+        gtk_label_set_text(GTK_LABEL(emoji_lbl), dict_format_emoji(payload->dict_entry->format));
+    }
+    gtk_widget_set_visible(icon, has_icon);
+    gtk_widget_set_visible(emoji_lbl, has_emoji);
+}
+
+static void disconnect_star_button(GtkWidget *star_btn) {
+    /* Matching by data as well would never find the handler: each has its own word */
+    g_signal_handlers_disconnect_matched(star_btn, G_SIGNAL_MATCH_FUNC, 0, 0, NULL,
+                                         (gpointer)on_sidebar_favorite_clicked, NULL);
+}
+
 static void sidebar_list_item_bind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer user_data) {
     (void)factory;
     SidebarListView *sidebar = user_data;
@@ -856,25 +862,6 @@ static void sidebar_list_item_bind(GtkSignalListItemFactory *factory, GtkListIte
     char *safe_subtitle = safe_markup_escape_n(subtitle, -1);
     char *markup = NULL;
 
-    /* Helper: show file icon or emoji fallback for dict rows */
-    auto void set_dict_icon(void);
-    void set_dict_icon(void) {
-        if (payload && payload->icon_path && payload->type == SIDEBAR_ROW_DICT) {
-            gtk_image_set_from_file(GTK_IMAGE(icon), payload->icon_path);
-            gtk_image_set_pixel_size(GTK_IMAGE(icon), 16);
-            gtk_widget_set_visible(icon, TRUE);
-            gtk_widget_set_visible(emoji_lbl, FALSE);
-        } else if (payload && payload->type == SIDEBAR_ROW_DICT && payload->dict_entry) {
-            gtk_widget_set_visible(icon, FALSE);
-            gtk_label_set_text(GTK_LABEL(emoji_lbl),
-                               dict_format_emoji(payload->dict_entry->format));
-            gtk_widget_set_visible(emoji_lbl, TRUE);
-        } else {
-            gtk_widget_set_visible(icon, FALSE);
-            gtk_widget_set_visible(emoji_lbl, FALSE);
-        }
-    }
-
     if (payload && payload->type == SIDEBAR_ROW_HINT) {
         if (*safe_subtitle) {
             markup = g_strdup_printf("<span alpha='75%%'>%s</span>\n<span alpha='60%%' size='small'>%s</span>",
@@ -888,18 +875,20 @@ static void sidebar_list_item_bind(GtkSignalListItemFactory *factory, GtkListIte
     } else if (*safe_subtitle) {
         markup = g_strdup_printf("%s\n<span alpha='65%%' size='small'>%s</span>",
                                  safe_title, safe_subtitle);
-        gtk_widget_set_visible(star_btn, payload->type == SIDEBAR_ROW_WORD);
-        set_dict_icon();
+        gtk_widget_set_visible(star_btn, payload && payload->type == SIDEBAR_ROW_WORD);
+        set_dict_row_icon(payload, icon, emoji_lbl);
     } else {
         markup = g_strdup(safe_title);
-        gtk_widget_set_visible(star_btn, payload->type == SIDEBAR_ROW_WORD);
-        set_dict_icon();
+        gtk_widget_set_visible(star_btn, payload && payload->type == SIDEBAR_ROW_WORD);
+        set_dict_row_icon(payload, icon, emoji_lbl);
     }
 
     gtk_label_set_markup(GTK_LABEL(label), markup);
 
-    g_signal_handlers_disconnect_by_func(star_btn, on_sidebar_favorite_clicked, NULL);
+    disconnect_star_button(star_btn);
     g_object_set_data(G_OBJECT(star_btn), "bind-item", item);
+    g_object_set_data(G_OBJECT(star_btn), "is-word",
+                      GINT_TO_POINTER(payload && payload->type == SIDEBAR_ROW_WORD));
     
     if (payload && payload->type == SIDEBAR_ROW_WORD) {
         g_signal_connect_data(star_btn, "clicked", G_CALLBACK(on_sidebar_favorite_clicked), g_strdup(title), free_signal_data, 0);
@@ -915,6 +904,7 @@ static void sidebar_list_item_bind(GtkSignalListItemFactory *factory, GtkListIte
     }
 
     g_free(markup);
+    g_free(safe_title);
     g_free(safe_subtitle);
 }
 
@@ -1026,27 +1016,29 @@ static gboolean fast_strncasestr(const char *haystack, size_t haystack_len, cons
     return FALSE;
 }
 
-static GPtrArray *build_search_entry_list(void) {
+/* The dictionaries of the current scope. Runs on the main thread: the settings and
+ * the scope can change while a search thread works through the list. */
+static GPtrArray *build_scope_entry_list(gboolean with_wiki) {
     GPtrArray *entries = g_ptr_array_new_with_free_func((GDestroyNotify)dict_entry_unref);
 
     g_mutex_lock(&dict_loader_mutex);
     for (DictEntry *entry = all_dicts; entry; entry = entry->next) {
-        dict_entry_ref(entry);
-        g_mutex_unlock(&dict_loader_mutex);
-
-        if (entry->dict && entry->dict->index &&
-            flat_index_count(entry->dict->index) > 0 &&
-            dict_entry_in_active_scope(entry)) {
-            g_ptr_array_add(entries, entry);
-        } else {
-            dict_entry_unref(entry);
+        if (!entry->dict || !dict_entry_in_active_scope(entry)) {
+            continue;
         }
-
-        g_mutex_lock(&dict_loader_mutex);
+        gboolean has_words = entry->dict->index && flat_index_count(entry->dict->index) > 0;
+        if (has_words || (with_wiki && entry->format == DICT_FORMAT_WIKI)) {
+            dict_entry_ref(entry);
+            g_ptr_array_add(entries, entry);
+        }
     }
     g_mutex_unlock(&dict_loader_mutex);
 
     return entries;
+}
+
+static GPtrArray *build_search_entry_list(void) {
+    return build_scope_entry_list(FALSE);
 }
 
 /* Called from settings-dialog's FTS builder via extern declaration.
@@ -1140,7 +1132,6 @@ static void sidebar_search_task_func(GTask *task, gpointer source_object, gpoint
                     char *title = (char*)l->data;
                     char *clean = normalize_headword_for_search(title, TRUE);
                     if (!clean) {
-                        g_free(title);
                         continue;
                     }
                     char *key = g_utf8_casefold(clean, -1);
@@ -1160,9 +1151,8 @@ static void sidebar_search_task_func(GTask *task, gpointer source_object, gpoint
                     } else {
                         g_free(key);
                     }
-                    g_free(title);
                 }
-                g_list_free(results);
+                g_list_free_full(results, g_free);
                 continue;
             }
 
@@ -1382,7 +1372,7 @@ static void sidebar_search_task_func(GTask *task, gpointer source_object, gpoint
             }
             size_t match_pos = dict_search_fts(state->current_dict->dict, state->current_dict->path,
                                                state->query, state->fts_regex, state->current_pos,
-                                               app_settings && app_settings->fts_enabled);
+                                               TRUE /* checked before the search started */);
             if (match_pos == (size_t)-1) {
                 state->has_current_pos = FALSE;
                 continue;
@@ -1542,6 +1532,7 @@ static void sidebar_search_task_func(GTask *task, gpointer source_object, gpoint
 
 static void populate_search_sidebar_with_mode(const char *query, gboolean force_fts) {
     cancel_sidebar_search();
+    g_clear_pointer(&fts_highlight_query, g_free);
 
     char *clean = normalize_headword_for_search(query, FALSE);
     if (!clean) {
@@ -1612,11 +1603,8 @@ static void populate_search_sidebar_with_mode(const char *query, gboolean force_
         : 0;
     
     /* Update FTS highlight query based on current search */
-    g_free(fts_highlight_query);
     if (sidebar_search_state->is_fts) {
         fts_highlight_query = g_strdup(sidebar_search_state->query);
-    } else {
-        fts_highlight_query = NULL;
     }
 
     for (int i = 0; i < BUCKET_COUNT; i++) {
@@ -1894,102 +1882,6 @@ static char *canonicalize_watch_path(const char *path) {
     return g_canonicalize_filename(path, NULL);
 }
 
-static char *strip_dict_extensions(const char *path) {
-    if (!path) return g_strdup("");
-    char *p = g_strdup(path);
-    size_t len = strlen(p);
-    
-    /* Strip compressed/double extensions first */
-    if (len > 7 && g_ascii_strcasecmp(p + len - 7, ".dsl.dz") == 0) {
-        p[len - 7] = '\0';
-    } else if (len > 8 && g_ascii_strcasecmp(p + len - 8, ".dict.dz") == 0) {
-        p[len - 8] = '\0';
-    } else if (len > 8 && g_ascii_strcasecmp(p + len - 8, ".xdxf.dz") == 0) {
-        p[len - 8] = '\0';
-    } else if (len > 8 && g_ascii_strcasecmp(p + len - 8, ".idx.gz") == 0) {
-        p[len - 8] = '\0';
-    }
-    
-    /* Strip single extensions */
-    len = strlen(p);
-    if (len > 4) {
-        if (g_ascii_strcasecmp(p + len - 4, ".dsl") == 0 ||
-            g_ascii_strcasecmp(p + len - 4, ".mdx") == 0 ||
-            g_ascii_strcasecmp(p + len - 4, ".ifo") == 0 ||
-            g_ascii_strcasecmp(p + len - 4, ".idx") == 0 ||
-            g_ascii_strcasecmp(p + len - 4, ".bgl") == 0 ||
-            g_ascii_strcasecmp(p + len - 4, ".xdxf") == 0 ||
-            g_ascii_strcasecmp(p + len - 4, ".slob") == 0) {
-            p[len - 4] = '\0';
-        }
-    }
-    return p;
-}
-
-static gboolean identity_path_ends_with_ci(const char *path, const char *suffix) {
-    gsize path_len = path ? strlen(path) : 0;
-    gsize suffix_len = suffix ? strlen(suffix) : 0;
-    return path && suffix && path_len >= suffix_len &&
-        g_ascii_strcasecmp(path + path_len - suffix_len, suffix) == 0;
-}
-
-static gboolean paths_can_share_dictionary_identity(const char *path1, const char *path2) {
-    if (!path1 || !path2) return FALSE;
-
-    gboolean dsl1 = identity_path_ends_with_ci(path1, ".dsl") || identity_path_ends_with_ci(path1, ".dsl.dz");
-    gboolean dsl2 = identity_path_ends_with_ci(path2, ".dsl") || identity_path_ends_with_ci(path2, ".dsl.dz");
-    if (dsl1 || dsl2) return dsl1 && dsl2;
-
-    gboolean dictd1 = identity_path_ends_with_ci(path1, ".index") ||
-                      identity_path_ends_with_ci(path1, ".dict") ||
-                      identity_path_ends_with_ci(path1, ".dict.dz");
-    gboolean dictd2 = identity_path_ends_with_ci(path2, ".index") ||
-                      identity_path_ends_with_ci(path2, ".dict") ||
-                      identity_path_ends_with_ci(path2, ".dict.dz");
-    if (dictd1 || dictd2) return dictd1 && dictd2;
-
-    gboolean xdxf1 = identity_path_ends_with_ci(path1, ".xdxf") || identity_path_ends_with_ci(path1, ".xdxf.dz");
-    gboolean xdxf2 = identity_path_ends_with_ci(path2, ".xdxf") || identity_path_ends_with_ci(path2, ".xdxf.dz");
-    if (xdxf1 || xdxf2) return xdxf1 && xdxf2;
-
-    return FALSE;
-}
-
-static gboolean paths_are_equivalent(const char *path1, const char *path2) {
-    if (!path1 || !path2) return FALSE;
-    if (strcmp(path1, path2) == 0) return TRUE;
-    
-    char *c1 = canonicalize_watch_path(path1);
-    char *c2 = canonicalize_watch_path(path2);
-    if (!c1 || !c2) {
-        g_free(c1);
-        g_free(c2);
-        return FALSE;
-    }
-    
-    if (strcmp(c1, c2) == 0) {
-        g_free(c1);
-        g_free(c2);
-        return TRUE;
-    }
-    
-    if (!paths_can_share_dictionary_identity(c1, c2)) {
-        g_free(c1);
-        g_free(c2);
-        return FALSE;
-    }
-
-    char *s1 = strip_dict_extensions(c1);
-    char *s2 = strip_dict_extensions(c2);
-    gboolean eq = (strcmp(s1, s2) == 0);
-    g_free(s1);
-    g_free(s2);
-    g_free(c1);
-    g_free(c2);
-    return eq;
-}
-
-
 static gboolean hash_table_remove_if_path_has_prefix(gpointer key, gpointer value, gpointer user_data) {
     (void)value;
     MonitorPathPrefix *prefix = user_data;
@@ -2009,6 +1901,7 @@ static void remove_directory_monitor_subtree(const char *path) {
 
 static gboolean dictionary_monitor_event_requires_reload(GFileMonitorEvent event_type) {
     switch (event_type) {
+        case G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT:
         case G_FILE_MONITOR_EVENT_CREATED:
         case G_FILE_MONITOR_EVENT_DELETED:
         case G_FILE_MONITOR_EVENT_MOVED:
@@ -2086,6 +1979,8 @@ static void add_directory_monitor_recursive(const char *root_path,
     if (dir) {
         const char *name = NULL;
         while ((name = g_dir_read_name(dir)) != NULL) {
+            /* The loader does not look into these either */
+            if (name[0] == '.' || g_str_has_suffix(name, ".files")) continue;
             char *child = g_build_filename(canonical_dir, name, NULL);
             if (g_file_test(child, G_FILE_TEST_IS_DIR)) {
                 add_directory_monitor_recursive(root_path, child, seen_dirs, depth + 1);
@@ -2173,6 +2068,23 @@ static gboolean dictionary_root_event_matches_path(const char *root_path, GFile 
     return matches;
 }
 
+static gboolean dictionary_change_is_relevant(const char *path) {
+    if (!path) return FALSE;
+    char *base = g_path_get_basename(path);
+    gboolean hidden = base[0] == '.'; /* e.g. .part files of a download */
+    const char *extension = strrchr(base, '.');
+    /* A deleted folder cannot be told from a file without an extension */
+    gboolean relevant = !hidden &&
+        (!extension || g_file_test(path, G_FILE_TEST_IS_DIR) ||
+         dict_detect_format(path) != DICT_FORMAT_UNKNOWN);
+    static const char *const companions[] = { ".idx", ".dict", ".dz", ".syn", ".gz", ".mdd" };
+    for (gsize i = 0; !hidden && !relevant && i < G_N_ELEMENTS(companions); i++) {
+        relevant = g_ascii_strcasecmp(extension, companions[i]) == 0;
+    }
+    g_free(base);
+    return relevant;
+}
+
 static void on_dictionary_dir_changed(GFileMonitor *monitor,
                                       GFile *file,
                                       GFile *other_file,
@@ -2196,6 +2108,8 @@ static void on_dictionary_dir_changed(GFileMonitor *monitor,
     }
 
     if (file_path && (event_type == G_FILE_MONITOR_EVENT_DELETED ||
+                      event_type == G_FILE_MONITOR_EVENT_RENAMED ||
+                      event_type == G_FILE_MONITOR_EVENT_MOVED ||
                       event_type == G_FILE_MONITOR_EVENT_MOVED_OUT ||
                       event_type == G_FILE_MONITOR_EVENT_UNMOUNTED)) {
         remove_directory_monitor_subtree(file_path);
@@ -2212,10 +2126,15 @@ static void on_dictionary_dir_changed(GFileMonitor *monitor,
         g_free(other_path);
     }
 
+    /* Only the parts of a dictionary and folders matter, not every file */
+    gboolean relevant = dictionary_change_is_relevant(file_path);
+    if (!relevant && other_file) {
+        char *other_path = g_file_get_path(other_file);
+        relevant = dictionary_change_is_relevant(other_path);
+        g_free(other_path);
+    }
     g_free(file_path);
-    if (dictionary_loading_in_progress) return;
-    if (g_get_monotonic_time() < rescan_suppress_until) return;
-    request_dictionary_directory_rescan(TRUE);
+    if (relevant) request_dictionary_directory_rescan(TRUE);
 }
 
 static void on_dictionary_root_parent_changed(GFileMonitor *monitor,
@@ -2244,8 +2163,6 @@ static void on_dictionary_root_parent_changed(GFileMonitor *monitor,
         remove_directory_monitor_subtree(root_path);
     }
 
-    if (dictionary_loading_in_progress) return;
-    if (g_get_monotonic_time() < rescan_suppress_until) return;
     request_dictionary_directory_rescan(TRUE);
 }
 
@@ -2318,6 +2235,9 @@ static guint rebuild_dict_entries_from_settings(void) {
             }
 
             DictEntry *entry = g_hash_table_lookup(existing_by_path, cfg->path);
+            if (entry && g_hash_table_contains(reused_entries, entry)) {
+                continue; /* listed twice; linking it again would make a loop */
+            }
             if (!entry) {
                 entry = dict_entry_new_shell(cfg->name, cfg->path, cfg->format);
             } else {
@@ -2331,7 +2251,6 @@ static guint rebuild_dict_entries_from_settings(void) {
                     entry->dict_id = settings_make_dictionary_id(cfg->path);
                 }
                 entry->format = cfg->format;
-                entry->has_matches = FALSE;
             }
 
             if (!entry) {
@@ -2437,7 +2356,8 @@ static void sync_settings_dictionaries_from_loaded(void) {
         dict_entry_ref(entry);
         g_mutex_unlock(&dict_loader_mutex);
 
-        if (entry->dict && entry->path) {
+        /* One that was deleted since it was loaded is still open here */
+        if (entry->dict && entry->path && g_file_test(entry->path, G_FILE_TEST_EXISTS)) {
             settings_upsert_dictionary(app_settings, entry->name, entry->path, "directory");
             g_hash_table_add(loaded_paths, g_strdup(entry->path));
         }
@@ -2627,7 +2547,9 @@ static gboolean dict_entry_visible_in_sidebar(DictEntry *entry) {
     if (!query || strlen(query) == 0) {
         return TRUE;
     }
-    return entry->has_matches;
+    WebKitWebView *wv = web_view;
+    GHashTable *matched = wv ? g_object_get_data(G_OBJECT(wv), "matched-dicts") : NULL;
+    return !matched || (entry->dict_id && g_hash_table_contains(matched, entry->dict_id));
 }
 
 static gboolean is_media_url(const char *uri) {
@@ -2663,7 +2585,6 @@ static char *resolve_audio_resource_from_dictionaries(const char *resource_dir,
         if (e->dict && e->dict->resource_dir && g_strcmp0(e->dict->resource_dir, resource_dir) == 0) {
             dict_mmap_ensure_resources(e->dict);
             if (e->dict->resource_reader) {
-                fprintf(stderr, "[AUDIO DEBUG] Searching ResourceReader for '%s'\n", sound_file);
                 audio_path = resource_reader_get(e->dict->resource_reader, sound_file);
                 if (audio_path) {
                     dict_entry_unref(e);
@@ -2682,124 +2603,149 @@ static char *resolve_audio_resource_from_dictionaries(const char *resource_dir,
     return audio_path;
 }
 
+/* Quotes a string for use in a script */
+static char *js_string_literal(const char *text) {
+    char *valid = g_utf8_make_valid(text ? text : "", -1);
+    GString *out = g_string_new("\"");
+    for (const char *p = valid; *p; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+        if (c < 0x20 || c == '"' || c == '\\' || c == '<' || c == 0x7f || c == 0x2028 || c == 0x2029) {
+            g_string_append_printf(out, "\\u%04x", c);
+        } else {
+            g_string_append_unichar(out, c);
+        }
+    }
+    g_string_append_c(out, '"');
+    g_free(valid);
+    return g_string_free(out, FALSE);
+}
+
+/* The word a link asks for. Parameters and the section are cut off before
+ * unescaping, so an escaped "R%26D" or "C%23" stays whole. */
+static char *lookup_link_word(const char *target) {
+    char *raw = g_strndup(target, strcspn(target, "&?#"));
+    char *word = g_uri_unescape_string(raw, NULL);
+    if (word) {
+        g_free(raw);
+    } else {
+        word = raw;
+    }
+    gsize len = strlen(word);
+    if (len > 1 && word[len - 1] == '/' && !strchr(target, '%')) {
+        word[len - 1] = '\0'; /* added by WebKit to a link without a path */
+    }
+    g_strdelimit(word, "_", ' ');
+    g_strstrip(word);
+    if (!*word) {
+        g_clear_pointer(&word, g_free);
+    }
+    return word;
+}
+
+static void play_sound_link(const char *uri) {
+    if (audio_try_play_encoded_sound_uri(uri, resolve_audio_resource_from_dictionaries, NULL)) {
+        return;
+    }
+    const char *sound_file = uri + 8;
+    if (!active_entry || !active_entry->dict) {
+        return;
+    }
+
+    DictMmap *dict = active_entry->dict;
+    char *audio_path = NULL;
+    dict_mmap_ensure_resources(dict);
+    if (dict->resource_reader) {
+        audio_path = resource_reader_get(dict->resource_reader, sound_file);
+    }
+    const char *dirs[] = { dict->resource_dir, dict->source_dir };
+    for (guint i = 0; i < G_N_ELEMENTS(dirs) && !audio_path; i++) {
+        if (!dirs[i]) continue;
+        audio_path = g_build_filename(dirs[i], sound_file, NULL);
+        if (!g_file_test(audio_path, G_FILE_TEST_EXISTS)) {
+            g_clear_pointer(&audio_path, g_free);
+        }
+    }
+    if (audio_path) {
+        audio_play_file(audio_path);
+    } else {
+        g_message("Sound file not found: %s", sound_file);
+    }
+    g_free(audio_path);
+}
+
 static gboolean on_decide_policy(WebKitWebView *v, WebKitPolicyDecision *d, WebKitPolicyDecisionType t, gpointer user_data) {
-    (void)v;
-    /* target="_new"/"_blank" links fire NEW_WINDOW_ACTION — open them externally */
-    if (t == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
-        WebKitNavigationPolicyDecision *nd = WEBKIT_NAVIGATION_POLICY_DECISION(d);
-        WebKitNavigationAction *na = webkit_navigation_policy_decision_get_navigation_action(nd);
-        WebKitURIRequest *req = webkit_navigation_action_get_request(na);
-        const char *uri = webkit_uri_request_get_uri(req);
-        if (uri && (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://"))) {
-            fprintf(stderr, "[EXTERNAL NEW WINDOW]: '%s'\n", uri);
+    if (t != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION &&
+        t != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+        webkit_policy_decision_use(d);
+        return TRUE;
+    }
+
+    WebKitNavigationPolicyDecision *nd = WEBKIT_NAVIGATION_POLICY_DECISION(d);
+    WebKitNavigationAction *na = webkit_navigation_policy_decision_get_navigation_action(nd);
+    const char *uri = webkit_uri_request_get_uri(webkit_navigation_action_get_request(na));
+    /* Scripts, frames and redirects of an article must not start anything */
+    gboolean clicked =
+        webkit_navigation_action_get_navigation_type(na) == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED ||
+        webkit_navigation_action_is_user_gesture(na);
+
+    if (uri && (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://"))) {
+        if (clicked && is_media_url(uri)) {
+            audio_play_file(uri);
+        } else if (clicked) {
             g_app_info_launch_default_for_uri(uri, NULL, NULL);
         }
         webkit_policy_decision_ignore(d);
         return TRUE;
     }
-    if (t == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
-        WebKitNavigationPolicyDecision *nd = WEBKIT_NAVIGATION_POLICY_DECISION(d);
-        WebKitNavigationAction *na = webkit_navigation_policy_decision_get_navigation_action(nd);
-        WebKitURIRequest *req = webkit_navigation_action_get_request(na);
-        const char *uri = webkit_uri_request_get_uri(req);
-        if (!uri) {
-            webkit_policy_decision_ignore(d);
-            return TRUE;
-        }
-        if (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://")) {
-            fprintf(stderr, "[EXTERNAL LINK CLICKED]: '%s'\n", uri);
-            g_app_info_launch_default_for_uri(uri, NULL, NULL);
-            webkit_policy_decision_ignore(d);
-            return TRUE;
-        }
-        if (g_str_has_prefix(uri, "dict://")) {
-            char *unescaped = g_uri_unescape_string(uri + 7, NULL);
-            fprintf(stderr, "[LINK CLICKED]: '%s'\n", unescaped ? unescaped : uri + 7);
-            g_free(unescaped);
-        } else if (g_str_has_prefix(uri, "entry://") || g_str_has_prefix(uri, "bword://")) {
-            char *unescaped = g_uri_unescape_string(uri + 8, NULL);
-            fprintf(stderr, "[LINK CLICKED]: '%s'\n", unescaped ? unescaped : uri + 8);
-            g_free(unescaped);
-        } else if (g_str_has_prefix(uri, "sound://")) {
-            /* Keep existing audio logic or omit logging if not requested */
-        } else if (is_media_url(uri) && (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://"))) {
-            fprintf(stderr, "[MEDIA URL CLICKED]: '%s'\n", uri);
-        } else if (g_strcmp0(uri, "file:///") != 0) {
-            fprintf(stderr, "[LINK CLICKED]: '%s'\n", uri);
-        }
-        if (g_str_has_prefix(uri, "dict://") || g_str_has_prefix(uri, "entry://") || g_str_has_prefix(uri, "bword://")) {
-            const char *word = g_str_has_prefix(uri, "dict://") ? uri + 7 : uri + 8;
-            char *unescaped = g_uri_unescape_string(word, NULL);
-            const char *final_word = unescaped ? unescaped : word;
-            
-            char *clean_word = g_strdup(final_word);
-            char *amp = strchr(clean_word, '&');
-            if (amp) *amp = '\0';
-            char *qmark = strchr(clean_word, '?');
-            if (qmark) *qmark = '\0';
-            
-            for (char *p = clean_word; *p; p++) {
-                if (*p == '_') *p = ' ';
-            }
-            
-            gtk_editable_set_text(GTK_EDITABLE(user_data), clean_word);
-            execute_search_now_for_query(clean_word, TRUE);
-            g_free(clean_word);
-            g_free(unescaped);
-            webkit_policy_decision_ignore(d);
-            return TRUE;
-        } else if (g_str_has_prefix(uri, "gdlookup://localhost/")) {
-            const char *word = uri + 21;
-            char *unescaped = g_uri_unescape_string(word, NULL);
-            const char *final_word = unescaped ? unescaped : word;
-            gtk_editable_set_text(GTK_EDITABLE(user_data), final_word);
-            execute_search_now_for_query(final_word, TRUE);
-            g_free(unescaped);
-            webkit_policy_decision_ignore(d);
-            return TRUE;
-        } else if (g_str_has_prefix(uri, "sound://")) {
-            if (!audio_try_play_encoded_sound_uri(uri, resolve_audio_resource_from_dictionaries, NULL)) {
-                const char *sound_file = uri + 8; // Skip "sound://"
-                fprintf(stderr, "[AUDIO CLICKED] Clicked: %s\n", sound_file);
-                
-                /* Backward-compatible fallback and lazy loading */
-                if (active_entry && active_entry->dict) {
-                    char *audio_path = NULL;
-                    dict_mmap_ensure_resources(active_entry->dict);
-                    if (active_entry->dict->resource_reader) {
-                        audio_path = resource_reader_get(active_entry->dict->resource_reader, sound_file);
-                    }
-                    if (!audio_path && active_entry->dict->resource_dir) {
-                        audio_path = g_build_filename(active_entry->dict->resource_dir, sound_file, NULL);
-                    }
-                    if (!audio_path && active_entry->dict->source_dir) {
-                        audio_path = g_build_filename(active_entry->dict->source_dir, sound_file, NULL);
-                    }
 
-                    if (audio_path && g_file_test(audio_path, G_FILE_TEST_EXISTS)) {
-                        audio_play_file(audio_path);
-                    } else {
-                        fprintf(stderr, "[AUDIO ERROR] File not found: %s\n", audio_path ? audio_path : sound_file);
-                    }
-                    g_free(audio_path);
-                } else {
-                    fprintf(stderr, "[AUDIO ERROR] No active dictionary entry\n");
-                }
-            }
-            
-            webkit_policy_decision_ignore(d);
-            return TRUE;
-        } else if (is_media_url(uri) && (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://"))) {
-            audio_play_file(uri);
-            webkit_policy_decision_ignore(d);
-            return TRUE;
-        } else if (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://")) {
-            /* Open external web links in the default browser, not inside the dict WebView */
-            fprintf(stderr, "[EXTERNAL URL]: '%s'\n", uri);
-            g_app_info_launch_default_for_uri(uri, NULL, NULL);
-            webkit_policy_decision_ignore(d);
-            return TRUE;
+    if (uri && g_str_has_prefix(uri, "mailto:")) {
+        if (clicked) g_app_info_launch_default_for_uri(uri, NULL, NULL);
+        webkit_policy_decision_ignore(d);
+        return TRUE;
+    }
+
+    if (uri && g_str_has_prefix(uri, "sound://")) {
+        play_sound_link(uri);
+        webkit_policy_decision_ignore(d);
+        return TRUE;
+    }
+
+    const char *target = NULL;
+    if (uri && (g_str_has_prefix(uri, "entry://") || g_str_has_prefix(uri, "bword://"))) {
+        target = uri + 8;
+    } else if (uri && g_str_has_prefix(uri, "dict://")) {
+        target = uri + 7;
+    } else if (uri && g_str_has_prefix(uri, "gdlookup://localhost/")) {
+        target = uri + 21;
+    }
+    if (target) {
+        const char *section = strchr(target, '#');
+        char *word = lookup_link_word(target);
+        if (word) {
+            gtk_editable_set_text(GTK_EDITABLE(user_data), word);
+            execute_search_now_for_query(word, TRUE);
+        } else if (section && section[1]) {
+            /* A link to another place in the same article */
+            char *id = g_uri_unescape_string(section + 1, NULL);
+            char *literal = js_string_literal(id ? id : section + 1);
+            char *js = g_strdup_printf(
+                "(function(id) {"
+                "  const el = document.getElementById(id) || document.getElementsByName(id)[0];"
+                "  if (el) el.scrollIntoView({behavior: 'smooth', block: 'start'});"
+                "})(%s);", literal);
+            webkit_web_view_evaluate_javascript(v, js, -1, NULL, NULL, NULL, NULL, NULL);
+            g_free(js);
+            g_free(literal);
+            g_free(id);
         }
+        g_free(word);
+        webkit_policy_decision_ignore(d);
+        return TRUE;
+    }
+
+    if (!uri || t == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        webkit_policy_decision_ignore(d);
+        return TRUE;
     }
     webkit_policy_decision_use(d);
     return TRUE;
@@ -2901,25 +2847,26 @@ static void on_find_prev(GtkButton *btn, gpointer user_data) {
         webkit_find_controller_search_previous(webkit_web_view_get_find_controller(web_view));
 }
 
+static void clear_find_marks(WebKitWebView *wv) {
+    if (!wv) return;
+    webkit_find_controller_search_finish(webkit_web_view_get_find_controller(wv));
+    webkit_web_view_evaluate_javascript(wv,
+        "(function() {"
+        "  document.querySelectorAll('mark.diction-match').forEach(m => {"
+        "    const parent = m.parentNode;"
+        "    if (!parent) return;"
+        "    while (m.firstChild) parent.insertBefore(m.firstChild, m);"
+        "    parent.removeChild(m);"
+        "  });"
+        "})();", -1, NULL, NULL, NULL, NULL, NULL);
+}
+
 static void on_find_close(GtkButton *btn, gpointer user_data) {
     (void)btn; (void)user_data;
     if (find_revealer) {
         gtk_revealer_set_reveal_child(find_revealer, FALSE);
-        if (web_view) {
-            webkit_find_controller_search_finish(webkit_web_view_get_find_controller(web_view));
-            const char *clear_js = 
-                "(function() {"
-                "  const marks = document.querySelectorAll('mark.diction-match');"
-                "  marks.forEach(m => {"
-                "    const parent = m.parentNode;"
-                "    if (!parent) return;"
-                "    while(m.firstChild) parent.insertBefore(m.firstChild, m);"
-                "    parent.removeChild(m);"
-                "  });"
-                "})();";
-            webkit_web_view_evaluate_javascript(web_view, clear_js, -1, NULL, NULL, NULL, NULL, NULL);
-        }
-        gtk_widget_grab_focus(GTK_WIDGET(web_view));
+        clear_find_marks(web_view);
+        if (web_view) gtk_widget_grab_focus(GTK_WIDGET(web_view));
     }
 }
 
@@ -2929,16 +2876,19 @@ static void on_find_search_changed(GtkSearchEntry *entry, gpointer user_data) {
     const char *text = gtk_editable_get_text(GTK_EDITABLE(entry));
     WebKitFindController *fc = webkit_web_view_get_find_controller(web_view);
     if (!text || strlen(text) == 0) {
-        webkit_find_controller_search_finish(fc);
+        clear_find_marks(web_view);
         if (find_status_label) gtk_label_set_text(find_status_label, "");
         return;
     }
     webkit_find_controller_search(fc, text, 
         WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE | WEBKIT_FIND_OPTIONS_WRAP_AROUND, 
         G_MAXUINT);
+    webkit_find_controller_count_matches(fc, text,
+        WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE | WEBKIT_FIND_OPTIONS_WRAP_AROUND,
+        G_MAXUINT);
 
     /* Manual highlighting to ensure readability in dark mode */
-    char *escaped_text = g_strescape(text, NULL);
+    char *escaped_text = js_string_literal(text);
     char *js = g_strdup_printf(
         "(function(text) {"
         "  function clear() {"
@@ -2976,7 +2926,7 @@ static void on_find_search_changed(GtkSearchEntry *entry, gpointer user_data) {
         "      } catch(e) {}"
         "    }"
         "  });"
-        "})('%s');", escaped_text);
+        "})(%s);", escaped_text);
     
     webkit_web_view_evaluate_javascript(web_view, js, -1, NULL, NULL, NULL, NULL, NULL);
     g_free(js);
@@ -2984,13 +2934,14 @@ static void on_find_search_changed(GtkSearchEntry *entry, gpointer user_data) {
 }
 
 static void on_find_counted_matches(WebKitFindController *fc, guint count, gpointer user_data) {
-    (void)fc; (void)user_data;
-    if (find_status_label) {
+    (void)user_data;
+    if (!web_view) return;
+    if (find_status_label && fc == webkit_web_view_get_find_controller(web_view)) {
         if (count == 0) {
             gtk_label_set_text(find_status_label, "No matches");
         } else {
             char buf[32];
-            g_snprintf(buf, sizeof(buf), "%u matches", count);
+            g_snprintf(buf, sizeof(buf), count == 1 ? "%u match" : "%u matches", count);
             gtk_label_set_text(find_status_label, buf);
         }
     }
@@ -2998,6 +2949,9 @@ static void on_find_counted_matches(WebKitFindController *fc, guint count, gpoin
 
 static gboolean on_find_shortcut_close(GtkWidget *widget, GVariant *args, gpointer user_data) {
     (void)widget; (void)args; (void)user_data;
+    if (!find_revealer || !gtk_revealer_get_reveal_child(find_revealer)) {
+        return FALSE; /* leave the key to others */
+    }
     on_find_close(NULL, NULL);
     return TRUE;
 }
@@ -3006,15 +2960,17 @@ static void on_find_action(GSimpleAction *action, GVariant *parameter, gpointer 
     (void)action; (void)parameter; (void)user_data;
     if (find_revealer) {
         gboolean active = gtk_revealer_get_reveal_child(find_revealer);
-        gtk_revealer_set_reveal_child(find_revealer, !active);
-        if (!active && find_bar_entry) {
+        if (active) {
+            on_find_close(NULL, NULL);
+            return;
+        }
+        gtk_revealer_set_reveal_child(find_revealer, TRUE);
+        if (find_bar_entry) {
             gtk_widget_grab_focus(GTK_WIDGET(find_bar_entry));
             const char *text = gtk_editable_get_text(GTK_EDITABLE(find_bar_entry));
             if (text && strlen(text) > 0) {
                 on_find_search_changed(find_bar_entry, NULL);
             }
-        } else {
-            gtk_widget_grab_focus(GTK_WIDGET(web_view));
         }
     }
 }
@@ -3100,15 +3056,18 @@ static void related_list_item_setup(GtkSignalListItemFactory *factory, GtkListIt
 static void on_sidebar_favorite_clicked(GtkButton *btn, gpointer user_data) {
     char *word = g_strdup(user_data);
     if (!word) return;
+    /* Saving rebuilds the lists, which can destroy the row this button is in */
+    GtkListItem *item = g_object_get_data(G_OBJECT(btn), "bind-item");
+    if (item) g_object_ref(item);
     gboolean is_favorite_now = word_list_contains_ci(favorite_words, word);
     update_favorites_word(word, !is_favorite_now);
     gboolean is_favorited = !is_favorite_now;
     gtk_button_set_icon_name(btn, is_favorited ? "starred-symbolic" : "non-starred-symbolic");
     
-    GtkListItem *item = g_object_get_data(G_OBJECT(btn), "bind-item");
     if (item) {
         gboolean selected = gtk_list_item_get_selected(item);
         gtk_widget_set_visible(GTK_WIDGET(btn), selected || is_favorited);
+        g_object_unref(item);
     }
     g_free(word);
 }
@@ -3140,7 +3099,11 @@ static void related_list_item_bind(GtkSignalListItemFactory *factory, GtkListIte
         payload = g_ptr_array_index(related_row_payloads, position);
     }
 
-    if (payload && payload->type == RELATED_ROW_HINT) {
+    disconnect_star_button(star_btn);
+    gboolean is_hint = payload && payload->type == RELATED_ROW_HINT;
+    g_object_set_data(G_OBJECT(star_btn), "is-word", GINT_TO_POINTER(!is_hint));
+
+    if (is_hint) {
         char *escaped = g_markup_escape_text(valid_text, -1);
         char *markup = g_strdup_printf("<span alpha='75%%'>%s</span>", escaped);
         gtk_label_set_markup(GTK_LABEL(label), markup);
@@ -3159,7 +3122,6 @@ static void related_list_item_bind(GtkSignalListItemFactory *factory, GtkListIte
     }
     g_free(markup_text);
     
-    g_signal_handlers_disconnect_by_func(star_btn, on_sidebar_favorite_clicked, NULL);
     const char *favorite_word = (payload && payload->word) ? payload->word : valid_text;
     g_signal_connect_data(star_btn, "clicked", G_CALLBACK(on_sidebar_favorite_clicked), g_strdup(favorite_word), free_signal_data, 0);
     
@@ -3195,7 +3157,6 @@ static void on_related_item_activated(GtkListView *view, guint position, gpointe
         return;
     }
 
-    fprintf(stderr, "[Result Clicked]: '%s'\n", payload->word);
     if (related_selection_model) {
         gtk_single_selection_set_selected(related_selection_model, position);
     }
@@ -3232,9 +3193,10 @@ static void on_dict_item_activated(GtkListView *view, guint position, gpointer u
     if (!payload || payload->type != SIDEBAR_ROW_DICT || !payload->dict_entry) {
         return;
     }
+    /* The list is rebuilt below, which frees the payload */
     DictEntry *target_entry = payload->dict_entry;
+    dict_entry_ref(target_entry);
     activate_dictionary_entry(target_entry);
-    populate_dict_sidebar();
 
     /* Find the new payload corresponding to the activated dictionary */
     for (guint i = 0; i < sidebar->payloads->len; i++) {
@@ -3247,6 +3209,7 @@ static void on_dict_item_activated(GtkListView *view, guint position, gpointer u
             break;
         }
     }
+    dict_entry_unref(target_entry);
 }
 
 static gboolean run_debounced_search(gpointer user_data) {
@@ -3274,10 +3237,7 @@ static char* render_entry_def_to_html(DictEntry *entry, size_t pos, const char *
             g_printerr("Failed to fetch wiki article '%s': %s\n", wiki_word, err->message);
             g_clear_error(&err);
         }
-        if (!html) {
-            html = g_strdup_printf("<p style='color: gray; font-style: italic;'>Article '%s' not found or failed to load.</p>", wiki_word);
-        }
-        return html;
+        return html; /* NULL if there is no such article */
     }
 
     const FlatTreeEntry *res = flat_index_get(entry->dict->index, pos);
@@ -3288,6 +3248,7 @@ static char* render_entry_def_to_html(DictEntry *entry, size_t pos, const char *
         char *missing = NULL;
         final_pos = mdx_resolve_link(entry->dict, pos, &missing);
         if (final_pos == (size_t)-1) {
+            if (!missing) return NULL; /* links that lead back to themselves */
             /* Redirect target not found — render a clickable link instead of raw text */
             char *escaped_target = g_markup_escape_text(missing, -1);
             char *uri_target = g_uri_escape_string(missing, NULL, FALSE);
@@ -3458,6 +3419,15 @@ static void navigate_to_history_item(NavHistoryItem *item) {
     AdwTabPage *page = adw_tab_view_get_selected_page(tab_view);
     set_tab_full_text_search(page, item->search_is_fts);
 
+    if (search_entry) {
+        g_signal_handlers_block_by_func(search_entry, on_search_changed, NULL);
+        gtk_editable_set_text(GTK_EDITABLE(search_entry), item->search_query);
+        g_signal_handlers_unblock_by_func(search_entry, on_search_changed, NULL);
+        if (search_button_label) gtk_label_set_text(search_button_label, item->search_query);
+        g_free(last_search_query);
+        last_search_query = g_strdup(item->search_query);
+    }
+
     if (g_ascii_strcasecmp(item->view_word, item->search_query) == 0) {
         populate_search_sidebar_with_mode(item->search_query, item->search_is_fts);
         execute_search_now_for_query(item->search_query, FALSE);
@@ -3493,11 +3463,14 @@ static void on_nav_forward_clicked(GtkButton *btn, gpointer user_data) {
     }
 }
 
-static void set_tab_metadata(WebKitWebView *wv, const char *query, const char *title, int is_firm) {
-    if (!tab_view || !wv) return;
+static AdwTabPage *get_page_of_web_view(WebKitWebView *wv) {
+    if (!tab_view || !wv) return NULL;
     GtkWidget *scroll = gtk_widget_get_ancestor(GTK_WIDGET(wv), GTK_TYPE_SCROLLED_WINDOW);
-    if (!scroll) return;
-    AdwTabPage *page = adw_tab_view_get_page(tab_view, scroll);
+    return scroll ? adw_tab_view_get_page(tab_view, scroll) : NULL;
+}
+
+static void set_tab_metadata(WebKitWebView *wv, const char *query, const char *title, int is_firm) {
+    AdwTabPage *page = get_page_of_web_view(wv);
     if (page) {
         if (query) g_object_set_data_full(G_OBJECT(page), "search-query", g_strdup(query), g_free);
         if (title) adw_tab_page_set_title(page, title);
@@ -3576,9 +3549,9 @@ static char *exact_lookup_definite_article_variant(const char *query) {
 
 typedef struct {
     DictEntry *dict;
+    guint order; /* place of the dictionary in the user's list */
     size_t pos;
     char *raw_hw;
-    char *clean_hw;
     char *display_hw;
 } ExactMatch;
 
@@ -3593,105 +3566,87 @@ static int compare_exact_match_items(gconstpointer a, gconstpointer b, gpointer 
         return (a_wiki == wiki_on_top) ? -1 : 1;
     }
 
-    int cmp = g_strcmp0(ma->clean_hw, mb->clean_hw);
-    if (cmp != 0) return cmp;
-    
-    /* Tie-breaker 1: Group by dictionary pointer (since they are collected sequentially) */
-    if (ma->dict != mb->dict) {
-        return (ma->dict < mb->dict) ? -1 : 1;
+    /* All entries of a dictionary stay together, in the order of the user's list */
+    if (ma->order != mb->order) {
+        return ma->order < mb->order ? -1 : 1;
     }
-    
-    /* Tie-breaker 2: Maintain original sequential order within the same dictionary */
     if (ma->pos != mb->pos) {
-        return (ma->pos < mb->pos) ? -1 : 1;
+        return ma->pos < mb->pos ? -1 : 1;
     }
-    
-    return 0; 
+    return 0;
 }
 
 static void exact_match_free(gpointer data) {
     ExactMatch *m = data;
     dict_entry_unref(m->dict);
     g_free(m->raw_hw);
-    g_free(m->clean_hw);
     g_free(m->display_hw);
     g_free(m);
 }
 
-static int append_exact_matches_html(GString *html_res, const char *query, const char *query_raw, gboolean *limited, int dark_mode, const char *color_theme, const char *render_style, const char *fts_highlight_query) {
+typedef struct {
+    GPtrArray *entries;      /* DictEntry, in the order of the user's list */
+    GHashTable *matched_ids; /* filled with the dictionaries that have a match */
+    gboolean wiki_on_top;
+} ExactSearch;
+
+static int append_exact_matches_html(ExactSearch *search, GString *html_res, const char *query, const char *query_raw, gboolean *limited, int dark_mode, const char *color_theme, const char *render_style, const char *fts_highlight_query) {
     int found_count = 0;
+    guint matching_dicts = 0;
     GPtrArray *matches = g_ptr_array_new_with_free_func(exact_match_free);
-    if (limited) *limited = FALSE;
+    *limited = FALSE;
+    size_t qlen = strlen(query);
 
-    g_mutex_lock(&dict_loader_mutex);
-    DictEntry *e = all_dicts;
-    while (e) {
-        dict_entry_ref(e);
-        g_mutex_unlock(&dict_loader_mutex);
+    for (guint order = 0; order < search->entries->len; order++) {
+        DictEntry *e = g_ptr_array_index(search->entries, order);
 
-        if (!e->dict || !dict_entry_in_active_scope(e)) {
-            g_mutex_lock(&dict_loader_mutex);
-            DictEntry *next = e->next;
-            dict_entry_unref(e);
-            e = next;
-            continue;
-        }
-
-        size_t qlen = strlen(query);
-        /* Use binary-only search — avoids the O(N) alias fallback scan that
-         * would otherwise linearly scan ALL entries of this dict. The outer loop
-         * already iterates every dictionary, so the fallback is pure waste. */
         if (e->format == DICT_FORMAT_WIKI) {
             ExactMatch *m = g_new0(ExactMatch, 1);
             m->dict = e;
+            m->order = order;
             dict_entry_ref(e);
-            m->pos = 0;
             m->raw_hw = g_strdup(query_raw ? query_raw : query);
-            m->clean_hw = normalize_headword_for_search(m->raw_hw, TRUE);
-            m->display_hw = g_strdup(query_raw ? query_raw : query);
-            
+            m->display_hw = g_strdup(m->raw_hw);
             g_ptr_array_add(matches, m);
-            if (matches->len >= MAX_EXACT_RENDERED_MATCHES) {
-                if (limited) *limited = TRUE;
-            }
-        } else {
-            size_t pos = flat_index_search_fast(e->dict->index, query);
-            while (pos != (size_t)-1) {
-                const FlatTreeEntry *res = flat_index_get(e->dict->index, pos);
-                if (!res) break;
-                
-                size_t hw_len = 0;
-                char *raw_hw = flat_index_get_headword(e->dict->index, pos, &hw_len);
-                if (!flat_index_entry_matches_query(raw_hw, res, query, qlen)) {
-                    g_free(raw_hw);
-                    break;
-                }
-
-                ExactMatch *m = g_new0(ExactMatch, 1);
-                m->dict = e;
-                dict_entry_ref(e);
-                m->pos = pos;
-                m->raw_hw = raw_hw;
-                m->clean_hw = normalize_headword_for_search(m->raw_hw, TRUE);
-                m->display_hw = normalize_headword_for_render(m->raw_hw, hw_len, FALSE);
-                
-                g_ptr_array_add(matches, m);
-                if (matches->len >= MAX_EXACT_RENDERED_MATCHES) {
-                    if (limited) *limited = TRUE;
-                    break;
-                }
-                pos++;
-                if (pos >= flat_index_count(e->dict->index)) break;
-            }
+            continue;
         }
+        if (*limited) continue; /* only Wikipedia can still be added */
 
-        g_mutex_lock(&dict_loader_mutex);
-        DictEntry *next = e->next;
-        dict_entry_unref(e);
-        e = next;
-        if (limited && *limited) break;
+        /* Use binary-only search — avoids the O(N) alias fallback scan that
+         * would otherwise linearly scan ALL entries of this dict. The outer loop
+         * already iterates every dictionary, so the fallback is pure waste. */
+        size_t pos = flat_index_search_fast(e->dict->index, query);
+        guint from_dict = 0;
+        while (pos != (size_t)-1 && from_dict < MAX_EXACT_RENDERED_MATCHES) {
+            const FlatTreeEntry *res = flat_index_get(e->dict->index, pos);
+            if (!res) break;
+
+            size_t hw_len = 0;
+            char *raw_hw = flat_index_get_headword(e->dict->index, pos, &hw_len);
+            if (!flat_index_entry_matches_query(raw_hw, res, query, qlen)) {
+                g_free(raw_hw);
+                break;
+            }
+            if (from_dict == 0 && ++matching_dicts > MAX_EXACT_RENDERED_MATCHES) {
+                *limited = TRUE;
+                g_free(raw_hw);
+                break;
+            }
+
+            ExactMatch *m = g_new0(ExactMatch, 1);
+            m->dict = e;
+            m->order = order;
+            dict_entry_ref(e);
+            m->pos = pos;
+            m->raw_hw = raw_hw;
+            m->display_hw = normalize_headword_for_render(m->raw_hw, hw_len, FALSE);
+            g_ptr_array_add(matches, m);
+
+            from_dict++;
+            pos++;
+            if (pos >= flat_index_count(e->dict->index)) break;
+        }
     }
-    g_mutex_unlock(&dict_loader_mutex);
 
     if (matches->len == 0) {
         g_ptr_array_unref(matches);
@@ -3699,7 +3654,7 @@ static int append_exact_matches_html(GString *html_res, const char *query, const
     }
 
     g_ptr_array_sort_with_data(matches, compare_exact_match_items,
-        GINT_TO_POINTER(app_settings && app_settings->wiki_on_top));
+        GINT_TO_POINTER(search->wiki_on_top));
 
     DictEntry *current_dict = NULL;
 
@@ -3707,7 +3662,7 @@ static int append_exact_matches_html(GString *html_res, const char *query, const
         ExactMatch *m = g_ptr_array_index(matches, i);
         char *rendered = render_entry_def_to_html(m->dict, m->pos, m->raw_hw, dark_mode, color_theme, render_style, fts_highlight_query);
         if (rendered) {
-            m->dict->has_matches = TRUE;
+            if (m->dict->dict_id) g_hash_table_add(search->matched_ids, g_strdup(m->dict->dict_id));
             char *escaped_hw = safe_markup_escape_n(m->display_hw, -1);
             
             if (m->dict != current_dict) {
@@ -3745,7 +3700,7 @@ static int append_exact_matches_html(GString *html_res, const char *query, const
         g_string_append(html_res, "</section>");
     }
 
-    if (limited && *limited) {
+    if (*limited) {
         g_string_append_printf(
             html_res,
             "<p style='opacity:.72;font-size:.92em;margin:12px 8px;'>Showing first %d matching dictionaries. Narrow the search or choose a dictionary scope for more.</p>",
@@ -3776,6 +3731,8 @@ typedef struct {
     WebKitWebView *target_wv;
     gboolean push_history;
     gboolean is_sidebar_click;
+    guint serial;
+    ExactSearch search;
 
     /* Outputs */
     int found_count;
@@ -3798,6 +3755,8 @@ static void async_search_data_free(AsyncSearchData *data) {
     g_free(data->html_result);
     g_free(data->used_query);
     if (data->target_wv) g_object_unref(data->target_wv);
+    if (data->search.entries) g_ptr_array_unref(data->search.entries);
+    if (data->search.matched_ids) g_hash_table_unref(data->search.matched_ids);
     g_free(data);
 }
 
@@ -3807,12 +3766,8 @@ static void search_webview_task_thread(GTask *task, gpointer source_object, gpoi
 
     GString *html_res = g_string_new("");
 
-    g_mutex_lock(&dict_loader_mutex);
-    for (DictEntry *e = all_dicts; e; e = e->next) e->has_matches = FALSE;
-    g_mutex_unlock(&dict_loader_mutex);
-
     data->exact_limited = FALSE;
-    data->found_count = append_exact_matches_html(html_res, data->query, data->query_raw, &data->exact_limited,
+    data->found_count = append_exact_matches_html(&data->search, html_res, data->query, data->query_raw, &data->exact_limited,
                                                   data->dark_mode, data->color_theme, data->render_style, data->fts_highlight_query_copy);
     
     data->used_query = g_strdup(data->query);
@@ -3822,7 +3777,7 @@ static void search_webview_task_thread(GTask *task, gpointer source_object, gpoi
         if (data->fallback_query) {
             g_string_truncate(html_res, 0);
             data->exact_limited = FALSE;
-            data->found_count = append_exact_matches_html(html_res, data->fallback_query, data->fallback_query, &data->exact_limited,
+            data->found_count = append_exact_matches_html(&data->search, html_res, data->fallback_query, data->fallback_query, &data->exact_limited,
                                                           data->dark_mode, data->color_theme, data->render_style, data->fts_highlight_query_copy);
             if (data->found_count > 0) {
                 g_free(data->used_query);
@@ -3858,6 +3813,17 @@ static void on_search_webview_task_ready(GObject *source_object, GAsyncResult *r
     GTask *task = G_TASK(res);
     AsyncSearchData *data = g_task_get_task_data(task);
 
+    /* A newer search for this tab has started; its result counts */
+    if (data->serial != GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(data->target_wv), "search-serial"))) {
+        return;
+    }
+    gboolean is_current = data->target_wv == get_current_web_view();
+    if (data->found_count > 0 || !data->is_sidebar_click) {
+        g_object_set_data_full(G_OBJECT(data->target_wv), "matched-dicts",
+                               g_hash_table_ref(data->search.matched_ids),
+                               (GDestroyNotify)g_hash_table_unref);
+    }
+
     if (data->found_count > 0) {
         queue_fts_highlight_for_web_view(data->target_wv,
                                          data->should_highlight_fts ? data->fts_highlight_query_copy : NULL);
@@ -3868,8 +3834,8 @@ static void on_search_webview_task_ready(GObject *source_object, GAsyncResult *r
         g_free(display_title);
 
         /* Auto-highlight the matching word in the search sidebar */
-        select_related_word(data->used_query);
-        if (data->push_history && data->target_wv == get_current_web_view()) {
+        if (is_current) select_related_word(data->used_query);
+        if (data->push_history && is_current) {
             update_history_word(data->query_raw);
             push_to_nav_history(data->query_raw, data->current_search_query, data->is_fts_tab);
         }
@@ -3888,7 +3854,7 @@ static void on_search_webview_task_ready(GObject *source_object, GAsyncResult *r
     }
 
     /* Refresh the Dictionaries sidebar so it shows only dicts with results */
-    if (!data->is_sidebar_click) {
+    if (is_current) {
         populate_dict_sidebar();
     }
 }
@@ -3897,7 +3863,9 @@ static void dispatch_async_webview_search(const char *query_raw, WebKitWebView *
     if (!target_wv) return;
 
     char *query = normalize_headword_for_search(query_raw, is_sidebar_click);
-    gboolean is_fts_tab = current_tab_is_full_text_search();
+    gboolean is_fts_tab = tab_page_is_full_text_search(get_page_of_web_view(target_wv));
+    guint serial = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(target_wv), "search-serial")) + 1;
+    g_object_set_data(G_OBJECT(target_wv), "search-serial", GUINT_TO_POINTER(serial));
     
     const char *current_search_query = search_entry ? gtk_editable_get_text(GTK_EDITABLE(search_entry)) : NULL;
     gboolean should_highlight_fts =
@@ -3911,6 +3879,8 @@ static void dispatch_async_webview_search(const char *query_raw, WebKitWebView *
         if (!is_sidebar_click) {
             render_idle_page_to_webview(target_wv, "Diction", "Start typing to search...");
             set_tab_metadata(target_wv, "", "Diction", 0);
+            g_object_set_data(G_OBJECT(target_wv), "matched-dicts", NULL);
+            if (target_wv == get_current_web_view()) populate_dict_sidebar();
         }
         g_free(query);
         return;
@@ -3925,6 +3895,10 @@ static void dispatch_async_webview_search(const char *query_raw, WebKitWebView *
     g_object_ref(target_wv);
     data->push_history = push_history;
     data->is_sidebar_click = is_sidebar_click;
+    data->serial = serial;
+    data->search.entries = build_scope_entry_list(TRUE);
+    data->search.matched_ids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    data->search.wiki_on_top = app_settings && app_settings->wiki_on_top;
     data->dark_mode = dark_mode;
     data->color_theme = g_strdup(app_settings ? app_settings->color_theme : "default");
     data->render_style = g_strdup((app_settings && app_settings->render_style && *app_settings->render_style) ? app_settings->render_style : "diction");
@@ -3938,7 +3912,7 @@ static void dispatch_async_webview_search(const char *query_raw, WebKitWebView *
         data->font_size);
 
     data->should_highlight_fts = should_highlight_fts;
-    data->fts_highlight_query_copy = (fts_highlight_query && *fts_highlight_query) ? g_strdup(fts_highlight_query) : NULL;
+    data->fts_highlight_query_copy = should_highlight_fts ? g_strdup(fts_highlight_query) : NULL;
     data->is_fts_tab = is_fts_tab;
     
     if (current_search_query) {
@@ -3982,7 +3956,7 @@ static void apply_fts_highlight_to_web_view(WebKitWebView *wv, const char *query
         return;
     }
 
-    char *escaped_text = g_strescape(query, NULL);
+    char *escaped_text = js_string_literal(query);
     char *js = g_strdup_printf(
         "(function(text) {"
         "  function clear() {"
@@ -4020,7 +3994,7 @@ static void apply_fts_highlight_to_web_view(WebKitWebView *wv, const char *query
         "      } catch (e) {}"
         "    }"
         "  });"
-        "})('%s');",
+        "})(%s);",
         escaped_text);
 
     webkit_web_view_evaluate_javascript(wv, js, -1, NULL, NULL, NULL, NULL, NULL);
@@ -4057,7 +4031,9 @@ static void on_search_changed(GtkEditable *entry, gpointer user_data) {
                 gboolean is_firm = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(page), "is-firm"));
                 if (is_firm) {
                     g_signal_handlers_block_by_func(tab_view, on_tab_selected, NULL);
-                    create_new_tab("Search", TRUE);
+                    gboolean was_fts = tab_page_is_full_text_search(page);
+                    set_tab_full_text_search(create_new_tab("Search", TRUE), was_fts);
+                    update_nav_buttons_state();
                     g_signal_handlers_unblock_by_func(tab_view, on_tab_selected, NULL);
                 }
             }
@@ -4094,7 +4070,7 @@ static void on_search_changed(GtkEditable *entry, gpointer user_data) {
             cancel_sidebar_search();
             g_clear_pointer(&fts_highlight_query, g_free);
             populate_search_sidebar_status("Full Text Search", "Type a word or phrase to search definitions in this scope.");
-        } else {
+        } else if (!last_search_query || strcmp(query, last_search_query) != 0) {
             populate_search_sidebar_with_mode(query, TRUE);
         }
     } else {
@@ -4126,13 +4102,16 @@ typedef struct {
     char *word;
     char *clean_hw;
     char *dict_name;
+    char *text_before; /* of the search entry */
+    GPtrArray *entries;
 } RandomWordIdleData;
 
 static gboolean on_random_word_found_idle(gpointer user_data) {
     random_word_in_progress = FALSE;
     RandomWordIdleData *id = user_data;
-    if (id->clean_hw) {
-        g_print("[DEBUG] Random Word: '%s' from dictionary: '%s'\n", id->clean_hw, id->dict_name ? id->dict_name : "Unknown");
+    const char *text_now = search_entry ? gtk_editable_get_text(GTK_EDITABLE(search_entry)) : NULL;
+    if (id->clean_hw && g_strcmp0(text_now, id->text_before) == 0) { /* else the user went on typing */
+        g_debug("Random word: '%s' from dictionary: '%s'", id->clean_hw, id->dict_name ? id->dict_name : "Unknown");
         gtk_editable_set_text(GTK_EDITABLE(search_entry), id->clean_hw);
         if (search_button_label) {
             gtk_label_set_text(GTK_LABEL(search_button_label), id->clean_hw);
@@ -4143,41 +4122,31 @@ static gboolean on_random_word_found_idle(gpointer user_data) {
     g_free(id->word);
     g_free(id->clean_hw);
     g_free(id->dict_name);
+    g_free(id->text_before);
+    g_ptr_array_unref(id->entries);
     g_free(id);
     return G_SOURCE_REMOVE;
 }
 
 static gpointer random_word_thread_worker(gpointer data) {
-    (void)data;
-    g_mutex_lock(&dict_loader_mutex);
+    RandomWordIdleData *id = data;
     guint64 total_count = 0;
-    for (DictEntry *e = all_dicts; e; e = e->next) {
-        if (e->dict && e->dict->index && flat_index_count(e->dict->index) > 0 && dict_entry_in_active_scope(e)) {
-            total_count += flat_index_count(e->dict->index);
-        }
+    for (guint i = 0; i < id->entries->len; i++) {
+        DictEntry *e = g_ptr_array_index(id->entries, i);
+        total_count += flat_index_count(e->dict->index);
     }
-    
+
     DictEntry *target_e = NULL;
-    if (total_count > 0) {
-        guint64 target_idx = (guint64)(g_random_double() * total_count);
-        if (target_idx >= total_count) target_idx = total_count - 1; /* Safety */
-        
-        guint64 cur_count = 0;
-        DictEntry *curr = all_dicts;
-        while (curr) {
-            if (curr->dict && curr->dict->index && flat_index_count(curr->dict->index) > 0 && dict_entry_in_active_scope(curr)) {
-                guint64 dict_count = flat_index_count(curr->dict->index);
-                if (target_idx >= cur_count && target_idx < cur_count + dict_count) {
-                    target_e = curr;
-                    dict_entry_ref(target_e);
-                    break;
-                }
-                cur_count += dict_count;
-            }
-            curr = curr->next;
+    guint64 target_idx = (guint64)(g_random_double() * total_count);
+    for (guint i = 0; i < id->entries->len && !target_e; i++) {
+        DictEntry *e = g_ptr_array_index(id->entries, i);
+        guint64 count = flat_index_count(e->dict->index);
+        if (target_idx < count) {
+            target_e = e;
+        } else {
+            target_idx -= count;
         }
     }
-    g_mutex_unlock(&dict_loader_mutex);
 
     if (target_e) {
         int attempts = 0;
@@ -4186,7 +4155,7 @@ static gpointer random_word_thread_worker(gpointer data) {
         char *clean_hw = NULL;
 
         while (attempts < 15) {
-            size_t rand_pos = (size_t)rand() % flat_index_count(target_e->dict->index);
+            size_t rand_pos = (size_t)(g_random_double() * flat_index_count(target_e->dict->index));
             node = flat_index_get(target_e->dict->index, rand_pos);
             if (!node) break;
 
@@ -4216,29 +4185,26 @@ static gpointer random_word_thread_worker(gpointer data) {
         }
 
         if (clean_hw) {
-            RandomWordIdleData *id = g_new0(RandomWordIdleData, 1);
             id->word = found_word;
             id->clean_hw = clean_hw;
             id->dict_name = g_strdup(target_e->name);
-            g_idle_add(on_random_word_found_idle, id);
-        } else {
-            g_idle_add(on_random_word_found_idle, g_new0(RandomWordIdleData, 1));
         }
-        dict_entry_unref(target_e);
-    } else {
-        g_idle_add(on_random_word_found_idle, g_new0(RandomWordIdleData, 1));
     }
+    g_idle_add(on_random_word_found_idle, id);
 
     return NULL;
 }
 
 static void on_random_clicked(GtkButton *btn, gpointer user_data) {
     (void)btn; (void)user_data;
-    if (!all_dicts) return;
+    if (!all_dicts || !search_entry) return;
     if (random_word_in_progress) return;
     random_word_in_progress = TRUE;
+    RandomWordIdleData *id = g_new0(RandomWordIdleData, 1);
+    id->entries = build_search_entry_list();
+    id->text_before = g_strdup(gtk_editable_get_text(GTK_EDITABLE(search_entry)));
     /* Launch background thread to avoid UI freeze during I/O */
-    g_thread_unref(g_thread_new("random-word-picker", random_word_thread_worker, NULL));
+    g_thread_unref(g_thread_new("random-word-picker", random_word_thread_worker, id));
 }
 
 static void maybe_show_startup_random_word(void) {
@@ -4274,7 +4240,9 @@ static void activate_dictionary_entry(DictEntry *e) {
         "var el = document.getElementById('dict-%s'); "
         "if (el) { el.scrollIntoView({behavior: 'smooth', block: 'start'}); }",
         e->dict_id);
-    webkit_web_view_evaluate_javascript(web_view, js, -1, NULL, NULL, NULL, NULL, NULL);
+    if (web_view) {
+        webkit_web_view_evaluate_javascript(web_view, js, -1, NULL, NULL, NULL, NULL, NULL);
+    }
     set_active_entry(e);
     populate_dict_sidebar();
 }
@@ -4283,7 +4251,6 @@ static void activate_dictionary_entry(DictEntry *e) {
 // Refresh the current search results when theme changes
 static void refresh_search_results(void) {
     if (!tab_view) return;
-    rescan_suppress_until = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
 
     GListModel *pages = G_LIST_MODEL(adw_tab_view_get_pages(tab_view));
     guint n_pages = g_list_model_get_n_items(pages);
@@ -4294,6 +4261,11 @@ static void refresh_search_results(void) {
         WebKitWebView *wv = get_web_view_from_scroll(scroll);
         if (wv) {
             const char *query = (const char *)g_object_get_data(G_OBJECT(page), "search-query");
+            /* What was typed for a full text search is not a word to look up */
+            if (tab_page_is_full_text_search(page) && !g_object_get_data(G_OBJECT(page), "is-firm")) {
+                g_object_unref(page);
+                continue;
+            }
             const char *live_query = search_entry
                 ? gtk_editable_get_text(GTK_EDITABLE(search_entry))
                 : NULL;
@@ -4307,7 +4279,9 @@ static void refresh_search_results(void) {
                 render_idle_page_to_webview(wv, "Diction", "Start typing to search...");
             }
         }
+        g_object_unref(page);
     }
+    g_object_unref(pages);
     
     // Also refresh the sidebars based on current selection
     const char *main_query = search_entry ? gtk_editable_get_text(GTK_EDITABLE(search_entry)) : NULL;
@@ -4403,7 +4377,9 @@ static void update_theme_colors(void) {
                 webkit_web_view_set_background_color(wv, &bg_color);
                 webkit_web_view_evaluate_javascript(wv, js_theme, -1, NULL, NULL, NULL, NULL, NULL);
             }
+            g_object_unref(page);
         }
+        g_object_unref(pages);
     }
     g_free(js_theme);
 
@@ -4702,7 +4678,9 @@ static void apply_font_to_webview(void *user_data) {
                 if (app_settings->font_size > 0)
                     webkit_settings_set_default_font_size(web_settings, (guint32)app_settings->font_size);
             }
+            g_object_unref(page);
         }
+        g_object_unref(pages);
     }
 
     /* Inject / replace a user stylesheet that forces the font on every
@@ -4817,6 +4795,9 @@ static void reload_dictionaries_from_settings(void *user_data);
 
 static gboolean reload_dictionaries_from_settings_idle(gpointer user_data) {
     (void)user_data;
+    if (dictionary_loading_in_progress) {
+        return G_SOURCE_CONTINUE; /* do not interrupt; look again later */
+    }
     dictionary_watch_reload_source_id = 0;
     reload_dictionaries_from_settings(NULL);
     return G_SOURCE_REMOVE;
@@ -4831,11 +4812,12 @@ static void request_dictionary_directory_rescan(gboolean force_directory_rescan)
         force_next_dictionary_directory_rescan();
     }
 
+    /* Start over with each event, so a file that is being copied is complete */
     if (dictionary_watch_reload_source_id != 0) {
-        return;
+        g_source_remove(dictionary_watch_reload_source_id);
     }
 
-    dictionary_watch_reload_source_id = g_timeout_add(600, reload_dictionaries_from_settings_idle, NULL);
+    dictionary_watch_reload_source_id = g_timeout_add(1500, reload_dictionaries_from_settings_idle, NULL);
 }
 
 static void reload_dictionaries_from_settings(void *user_data) {
@@ -4844,7 +4826,8 @@ static void reload_dictionaries_from_settings(void *user_data) {
         force_directory_rescan_requested || should_rescan_dictionary_dirs();
     force_directory_rescan_requested = FALSE;
     startup_random_word_pending = FALSE;
-    g_atomic_int_inc(&loader_generation);
+    request_loader_cancel(); /* its result would be out of date */
+    active_load_generation = -1;
     refresh_dictionary_directory_monitors();
     if (search_execute_source_id != 0) {
         g_source_remove(search_execute_source_id);
@@ -4878,6 +4861,7 @@ static void reload_dictionaries_from_settings(void *user_data) {
 
 static void finalize_dictionary_loading(gboolean allow_random_word, gboolean sync_settings_from_loaded) {
     dictionary_loading_in_progress = FALSE;
+    active_load_generation = -1;
     if (!main_window) {
         GApplication *app = g_application_get_default();
         if (app) {
@@ -4909,8 +4893,7 @@ static void finalize_dictionary_loading(gboolean allow_random_word, gboolean syn
     populate_favorites_sidebar();
     rebuild_search_scope_menu();
     update_search_scope_button_label();
-    populate_search_sidebar(gtk_editable_get_text(GTK_EDITABLE(search_entry)));
-    refresh_search_results();
+    refresh_search_results(); /* and the search sidebar */
 
     if (startup_splash_is_active()) {
         startup_splash_close();
@@ -4919,7 +4902,7 @@ static void finalize_dictionary_loading(gboolean allow_random_word, gboolean syn
         }
     }
 
-    if (!all_dicts) {
+    if (!all_dicts && web_view) {
         webkit_web_view_load_html(web_view,
             "<h2>No Dictionaries Found</h2>"
             "<p>Open <b>Preferences</b> and add a dictionary directory.</p>",
@@ -4959,21 +4942,35 @@ static void quit_from_tray(void) {
 
 static GSimpleAction *wikipedia_action = NULL;
 
+/* Dictionaries that are off are not loaded until they are turned on */
+static gboolean enabled_dictionary_was_never_loaded(void) {
+    gboolean found = FALSE;
+    g_mutex_lock(&dict_loader_mutex);
+    for (DictEntry *e = all_dicts; e && !found; e = e->next) {
+        found = !e->dict && e->path && dict_entry_enabled(e) &&
+                !(load_attempted_paths && g_hash_table_contains(load_attempted_paths, e->path));
+    }
+    g_mutex_unlock(&dict_loader_mutex);
+    return found;
+}
+
 static void refresh_dictionaries_ui(void *user_data) {
     (void)user_data;
     if (wikipedia_action && app_settings) {
         g_simple_action_set_state(wikipedia_action, g_variant_new_boolean(app_settings->wiki_enabled));
+    }
+    if (app_settings && !dictionary_loading_in_progress && !opened_from_argument) {
+        rebuild_dict_entries_from_settings(); /* order and removals */
+        if (enabled_dictionary_was_never_loaded()) {
+            reload_dictionaries_from_settings(NULL);
+        }
     }
     populate_dict_sidebar();
     populate_history_sidebar();
     populate_favorites_sidebar();
     rebuild_search_scope_menu();
     update_search_scope_button_label();
-
-    if (search_entry) {
-        populate_search_sidebar(gtk_editable_get_text(GTK_EDITABLE(search_entry)));
-    }
-    refresh_search_results();
+    refresh_search_results(); /* and the search sidebar */
 
     if (app_settings) {
         if (app_settings->tray_icon_enabled) {
@@ -5025,7 +5022,7 @@ static void on_search_scope_action(GSimpleAction *action, GVariant *parameter, g
 static void on_full_text_search_action(GSimpleAction *action, GVariant *parameter, gpointer user_data) {
     (void)action; (void)parameter; (void)user_data;
 
-    AdwTabPage *page = adw_tab_view_get_selected_page(tab_view);
+    AdwTabPage *page = tab_view ? adw_tab_view_get_selected_page(tab_view) : NULL;
     if (!search_entry || !page) {
         return;
     }
@@ -5060,8 +5057,11 @@ static void on_full_text_search_action(GSimpleAction *action, GVariant *paramete
     }
 
     g_free(clean_query);
-    if (!enable_fts) {
+    if (enable_fts) {
+        populate_search_sidebar_with_mode(query, TRUE);
+    } else {
         populate_search_sidebar(query);
+        execute_search_now();
     }
 }
 
@@ -5206,7 +5206,8 @@ typedef struct {
     int   n_dirs;
     char **manual_paths;  // NULL-terminated array of manually-added dictionary files
     int   n_manual;
-    GHashTable *ignored_paths;
+    GHashTable *ignored_paths; // hidden and disabled dictionaries
+    guint n_workers;
     gint  generation;
     gboolean discover_from_dirs;
 } LoadThreadArgs;
@@ -5220,277 +5221,6 @@ typedef struct {
     char      *status_text;
     gboolean   sync_settings;
 } LoadIdleData;
-
-static gboolean loader_path_ends_with_ci(const char *path, const char *suffix) {
-    gsize path_len = path ? strlen(path) : 0;
-    gsize suffix_len = suffix ? strlen(suffix) : 0;
-    if (!path || !suffix || path_len < suffix_len) {
-        return FALSE;
-    }
-
-    return g_ascii_strcasecmp(path + path_len - suffix_len, suffix) == 0;
-}
-
-static gboolean loader_is_dsl_family_path(const char *path) {
-    return loader_path_ends_with_ci(path, ".dsl") || loader_path_ends_with_ci(path, ".dsl.dz");
-}
-
-static char *loader_dsl_family_key(const char *path) {
-    if (loader_path_ends_with_ci(path, ".dsl.dz")) {
-        return g_strndup(path, strlen(path) - 3);
-    }
-    return g_strdup(path);
-}
-
-static char *loader_dsl_preferred_variant(const char *path) {
-    if (loader_path_ends_with_ci(path, ".dsl.dz")) {
-        return g_strdup(path);
-    }
-    if (loader_path_ends_with_ci(path, ".dsl")) {
-        char *compressed = g_strconcat(path, ".dz", NULL);
-        if (g_file_test(compressed, G_FILE_TEST_EXISTS)) {
-            return compressed;
-        }
-        g_free(compressed);
-    }
-    return g_strdup(path);
-}
-
-static void loader_add_candidate_path(const char *path,
-                                      GPtrArray *out_paths,
-                                      GHashTable *seen_paths,
-                                      GHashTable *seen_dsl_families,
-                                      GHashTable *ignored_paths) {
-    if (!path || !out_paths) {
-        return;
-    }
-
-    DictFormat fmt = dict_detect_format(path);
-    if (fmt == DICT_FORMAT_UNKNOWN) {
-        return;
-    }
-
-    char *load_path = NULL;
-    char *family_key = NULL;
-
-    if (fmt == DICT_FORMAT_DSL && loader_is_dsl_family_path(path)) {
-        family_key = loader_dsl_family_key(path);
-        if (seen_dsl_families && g_hash_table_contains(seen_dsl_families, family_key)) {
-            g_free(family_key);
-            return;
-        }
-        load_path = loader_dsl_preferred_variant(path);
-    } else {
-        load_path = g_strdup(path);
-    }
-
-    if ((ignored_paths && g_hash_table_contains(ignored_paths, load_path)) ||
-        (seen_paths && g_hash_table_contains(seen_paths, load_path))) {
-        g_free(load_path);
-        g_free(family_key);
-        return;
-    }
-
-    if (seen_dsl_families && family_key) {
-        g_hash_table_add(seen_dsl_families, family_key);
-        family_key = NULL;
-    }
-
-    if (seen_paths) {
-        g_hash_table_add(seen_paths, g_strdup(load_path));
-    }
-
-    g_ptr_array_add(out_paths, load_path);
-    g_free(family_key);
-}
-
-
-static void collect_dictionary_candidate_paths_with_find(const char *dirpath,
-                                                        GPtrArray *out_paths,
-                                                        GHashTable *seen_paths,
-                                                        GHashTable *seen_dsl_families,
-                                                        GHashTable *ignored_paths,
-                                                        gint generation,
-                                                        GCancellable *cancellable) {
-    if (!dirpath || !out_paths) return;
-
-    char *expanded = NULL;
-    if (dirpath[0] == '~') {
-        expanded = g_build_filename(g_get_home_dir(), dirpath + 1, NULL);
-    } else {
-        expanded = g_strdup(dirpath);
-    }
-
-    /* Use GSubprocess to run 'find'. Skip heavy folders. 
-     * Use -iname for case-insensitivity and -maxdepth 5. */
-    GPtrArray *argv_array = g_ptr_array_new();
-    g_ptr_array_add(argv_array, g_strdup("find"));
-    g_ptr_array_add(argv_array, g_strdup(expanded));
-    g_ptr_array_add(argv_array, g_strdup("-maxdepth"));
-    g_ptr_array_add(argv_array, g_strdup("5"));
-    g_ptr_array_add(argv_array, g_strdup("-type"));
-    g_ptr_array_add(argv_array, g_strdup("f"));
-    g_ptr_array_add(argv_array, g_strdup("("));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.mdx"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.dsl"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.dsl.dz"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.ifo"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.bgl"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.slob"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.zim"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.zimaa"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.xdxf"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.xdxf.dz"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.tar.bz2"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.tar.gz"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.tar.xz"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.tgz"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.zip"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.index"));
-    g_ptr_array_add(argv_array, g_strdup("-o"));
-    g_ptr_array_add(argv_array, g_strdup("-iname")); g_ptr_array_add(argv_array, g_strdup("*.dct"));
-    g_ptr_array_add(argv_array, g_strdup(")"));
-    g_ptr_array_add(argv_array, g_strdup("-not")); g_ptr_array_add(argv_array, g_strdup("-path")); g_ptr_array_add(argv_array, g_strdup("*/node_modules/*"));
-    g_ptr_array_add(argv_array, g_strdup("-not")); g_ptr_array_add(argv_array, g_strdup("-path")); g_ptr_array_add(argv_array, g_strdup("*/.git/*"));
-    g_ptr_array_add(argv_array, g_strdup("-not")); g_ptr_array_add(argv_array, g_strdup("-path")); g_ptr_array_add(argv_array, g_strdup("*/build/*"));
-    g_ptr_array_add(argv_array, g_strdup("-not")); g_ptr_array_add(argv_array, g_strdup("-path")); g_ptr_array_add(argv_array, g_strdup("*/dist/*"));
-    g_ptr_array_add(argv_array, g_strdup("-not")); g_ptr_array_add(argv_array, g_strdup("-path")); g_ptr_array_add(argv_array, g_strdup("*/__pycache__/*"));
-    g_ptr_array_add(argv_array, NULL);
-
-    gchar **argv = (gchar **)g_ptr_array_free(argv_array, FALSE);
-    
-    char *cmd_joined = g_strjoinv(" ", argv);
-    fprintf(stderr, "DEBUG: executing %s\n", cmd_joined);
-    g_free(cmd_joined);
-    
-    GError *err = NULL;
-    GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
-    GSubprocess *sub = g_subprocess_launcher_spawnv(launcher, (const gchar * const *)argv, &err);
-    g_strfreev(argv);
-    g_object_unref(launcher);
-    
-    g_free(expanded);
-    
-    if (!sub) {
-        if (err) {
-            fprintf(stderr, "[LOADER] GSubprocess failed: %s\n", err->message);
-            g_error_free(err);
-        }
-        return;
-    }
-
-    GInputStream *stdout_stream = g_subprocess_get_stdout_pipe(sub);
-    GDataInputStream *dstream = g_data_input_stream_new(stdout_stream);
-
-    int count = 0;
-    char *line = NULL;
-    gsize length = 0;
-    while ((line = g_data_input_stream_read_line_utf8(dstream, &length, cancellable, NULL)) != NULL) {
-        if (generation != g_atomic_int_get(&loader_generation)) {
-            g_free(line);
-            break;
-        }
-        if (g_cancellable_is_cancelled(cancellable)) {
-            g_free(line);
-            break;
-        }
-        if (line[0] == '\0') {
-            g_free(line);
-            continue;
-        }
-
-        count++;
-        guint before = out_paths->len;
-        loader_add_candidate_path(line, out_paths, seen_paths, seen_dsl_families, ignored_paths);
-        if (out_paths->len > before) {
-            const char *new_path = g_ptr_array_index(out_paths, out_paths->len - 1);
-            char *b = g_path_get_basename(new_path);
-            settings_scan_notify(b, new_path, DICT_LOADER_EVENT_DISCOVERED);
-            g_free(b);
-        }
-        g_free(line);
-    }
-
-    /* Force kill the subprocess so it doesn't linger reading a dead mount */
-    g_subprocess_force_exit(sub);
-    g_object_unref(dstream);
-    g_object_unref(sub);
-
-    fprintf(stderr, "[LOADER] Discovery found %d raw candidates\n", count);
-}
-
-static void collect_dictionary_candidate_paths_recursive(const char *dirpath,
-                                                         GPtrArray *out_paths,
-                                                         GHashTable *seen_paths,
-                                                         GHashTable *seen_dsl_families,
-                                                         GHashTable *ignored_paths,
-                                                         gint generation,
-                                                         int depth) {
-    if (!dirpath || !out_paths || depth > 5) {
-        return;
-    }
-    /* Fallback to C recursive scanner if find is not used or fails */
-    if (generation != g_atomic_int_get(&loader_generation)) return;
-
-    char *expanded = NULL;
-    if (dirpath[0] == '~') {
-        expanded = g_build_filename(g_get_home_dir(), dirpath + 1, NULL);
-    } else {
-        expanded = g_strdup(dirpath);
-    }
-
-    GDir *dir = g_dir_open(expanded, 0, NULL);
-    g_free(expanded);
-    if (!dir) return;
-
-    const char *name = NULL;
-    while ((name = g_dir_read_name(dir)) != NULL) {
-        if (name[0] == '.') continue;
-        if (generation != g_atomic_int_get(&loader_generation)) break;
-
-        char *full = g_build_filename(dirpath, name, NULL);
-        if (g_file_test(full, G_FILE_TEST_IS_DIR)) {
-            if (!loader_path_ends_with_ci(full, ".files") &&
-                !loader_path_ends_with_ci(full, ".dsl.files") &&
-                !loader_path_ends_with_ci(full, ".dsl.dz.files") &&
-                g_ascii_strcasecmp(name, "node_modules") != 0 &&
-                g_ascii_strcasecmp(name, "build") != 0 &&
-                g_ascii_strcasecmp(name, "dist") != 0 &&
-                g_ascii_strcasecmp(name, "vendor") != 0 &&
-                g_ascii_strcasecmp(name, "__pycache__") != 0) {
-                collect_dictionary_candidate_paths_recursive(full, out_paths,
-                                                            seen_paths, seen_dsl_families,
-                                                            ignored_paths, generation, depth + 1);
-            }
-        } else {
-            guint before = out_paths->len;
-            loader_add_candidate_path(full, out_paths, seen_paths, seen_dsl_families, ignored_paths);
-            if (out_paths->len > before) {
-                const char *new_path = g_ptr_array_index(out_paths, out_paths->len - 1);
-                char *b = g_path_get_basename(new_path);
-                settings_scan_notify(b, new_path, DICT_LOADER_EVENT_DISCOVERED);
-                g_free(b);
-            }
-        }
-        g_free(full);
-    }
-    g_dir_close(dir);
-}
 
 static DictEntry *create_dict_entry_from_loaded(const char *path, DictFormat fmt, DictMmap *dict) {
     if (!path || !dict) {
@@ -5580,9 +5310,9 @@ static gboolean on_dict_loaded_idle(gpointer user_data) {
     LoadIdleData *ld = user_data;
 
     if (ld->generation != g_atomic_int_get(&loader_generation)) {
-        if (ld->kind == LOAD_IDLE_DONE) {
-            /* Even if generation changed (due to cancellation), we MUST finalize loading 
-             * to close the splash and restore UI state. */
+        /* A cancelled load still has to close the splash and restore the UI, but
+         * one that was replaced by a newer load must not end that one. */
+        if (ld->kind == LOAD_IDLE_DONE && ld->generation == active_load_generation) {
             finalize_dictionary_loading(TRUE, ld->sync_settings);
         }
         if (ld->entry) {
@@ -5614,7 +5344,7 @@ static gboolean on_dict_loaded_idle(gpointer user_data) {
         DictEntry *prev = NULL;
         DictEntry *existing = NULL;
         for (DictEntry *curr = all_dicts; curr; curr = curr->next) {
-            if (curr->path && paths_are_equivalent(curr->path, e->path)) {
+            if (curr->path && settings_paths_are_equivalent(curr->path, e->path)) {
                 existing = curr;
                 break;
             }
@@ -5659,7 +5389,7 @@ static gboolean on_dict_loaded_idle(gpointer user_data) {
         prev = NULL;
         DictEntry *found_again = NULL;
         for (DictEntry *curr = all_dicts; curr; curr = curr->next) {
-            if (curr->path && paths_are_equivalent(curr->path, e->path)) {
+            if (curr->path && settings_paths_are_equivalent(curr->path, e->path)) {
                 found_again = curr;
                 break;
             }
@@ -5731,13 +5461,6 @@ static void load_one_dict_worker(gpointer data, gpointer user_data) {
         return;
     }
 
-    extern gboolean g_emfile_hit;
-    if (g_emfile_hit) {
-        g_atomic_int_add(la->completed, 1);
-        g_free(la);
-        return;
-    }
-
     DictFormat fmt = dict_detect_format(la->path);
 
     /* Notify scan dialog that this specific file is now being loaded */
@@ -5773,46 +5496,34 @@ static void load_one_dict_worker(gpointer data, gpointer user_data) {
 static gpointer dict_load_thread(gpointer user_data) {
     LoadThreadArgs *args = user_data;
     GPtrArray *candidate_paths = g_ptr_array_new_with_free_func(g_free);
+
+    /* A shortage of file descriptors in an earlier load is over */
+    extern volatile gboolean g_emfile_hit;
+    g_atomic_int_set((gint *)&g_emfile_hit, FALSE);
+
+    /* The order of the user's list comes first, then new files by name. */
+    char **roots[] = { args->manual_paths, args->dirs };
+    int n_roots[] = { args->n_manual, args->n_dirs };
     GHashTable *seen_paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    GHashTable *seen_dsl_families = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-
-    g_mutex_lock(&loader_cancel_mutex);
-    if (loader_cancellable) {
-        g_object_unref(loader_cancellable);
-    }
-    loader_cancellable = g_cancellable_new();
-    GCancellable *cancellable = g_object_ref(loader_cancellable);
-    g_mutex_unlock(&loader_cancel_mutex);
-
-    if (args->generation != g_atomic_int_get(&loader_generation)) {
-        g_object_unref(cancellable);
-        goto cleanup;
-    }
-
-    for (int i = 0; i < args->n_manual; i++) {
-        const char *path = args->manual_paths[i];
-        loader_add_candidate_path(path, candidate_paths, seen_paths, seen_dsl_families,
-                                  args->ignored_paths);
-    }
-
-    gboolean has_find = g_file_test("/usr/bin/find", G_FILE_TEST_EXISTS);
-    for (int i = 0; i < args->n_dirs; i++) {
-        if (args->generation != g_atomic_int_get(&loader_generation)) break;
-        if (g_cancellable_is_cancelled(cancellable)) break;
-        if (has_find) {
-            collect_dictionary_candidate_paths_with_find(args->dirs[i], candidate_paths,
-                                                        seen_paths, seen_dsl_families,
-                                                        args->ignored_paths, args->generation, cancellable);
-        } else {
-            collect_dictionary_candidate_paths_recursive(args->dirs[i], candidate_paths,
-                                                        seen_paths, seen_dsl_families,
-                                                        args->ignored_paths, args->generation, 0);
+    for (int group = 0; group < 2; group++) {
+        for (int i = 0; i < n_roots[group]; i++) {
+            GPtrArray *found = dict_loader_collect_files(&roots[group][i], 1,
+                                                         &loader_generation, args->generation);
+            for (guint j = 0; j < found->len; j++) {
+                const char *path = g_ptr_array_index(found, j);
+                if (g_hash_table_contains(args->ignored_paths, path) ||
+                    !g_hash_table_add(seen_paths, g_strdup(path))) {
+                    continue;
+                }
+                g_ptr_array_add(candidate_paths, g_strdup(path));
+                char *basename = g_path_get_basename(path);
+                settings_scan_notify(basename, path, DICT_LOADER_EVENT_DISCOVERED);
+                g_free(basename);
+            }
+            g_ptr_array_unref(found);
         }
     }
-    
-    g_object_unref(cancellable);
-
-    /* Discovery happens and notifies incrementally in collectors now */
+    g_hash_table_unref(seen_paths);
 
     guint total_candidates = candidate_paths->len;
     queue_loader_idle(LOAD_IDLE_STATUS, args->generation, 0, total_candidates,
@@ -5824,11 +5535,8 @@ static gpointer dict_load_thread(gpointer user_data) {
         volatile gint completed_count = 0;
 
         /* Parallelize dictionary loading to improve startup performance */
-        guint n_workers = (guint)app_settings->max_indexer_threads;
-        if (n_workers < 1) n_workers = 1;
-        if (n_workers > 4) n_workers = 4;
         GError *pool_error = NULL;
-        GThreadPool *pool = g_thread_pool_new(load_one_dict_worker, NULL, (gint)n_workers, FALSE, &pool_error);
+        GThreadPool *pool = g_thread_pool_new(load_one_dict_worker, NULL, (gint)args->n_workers, FALSE, &pool_error);
 
         if (pool) {
             for (guint i = 0; i < candidate_paths->len && i < (guint)MAX_DICTS; i++) {
@@ -5855,9 +5563,6 @@ static gpointer dict_load_thread(gpointer user_data) {
             }
             for (guint i = 0; i < candidate_paths->len && i < (guint)MAX_DICTS; i++) {
                 if (args->generation != g_atomic_int_get(&loader_generation)) break;
-                extern gboolean g_emfile_hit;
-                if (g_emfile_hit) continue;
-
                 const char *path = g_ptr_array_index(candidate_paths, i);
                 DictFormat fmt = dict_detect_format(path);
                 DictMmap *dict = dict_load_any(path, fmt, &loader_generation, args->generation);
@@ -5878,7 +5583,6 @@ static gpointer dict_load_thread(gpointer user_data) {
         }
     }
 
-cleanup:
     queue_loader_idle(LOAD_IDLE_DONE, args->generation,
                       candidate_paths ? candidate_paths->len : 0,
                       candidate_paths ? candidate_paths->len : 0,
@@ -5887,12 +5591,6 @@ cleanup:
     // Free args
     if (candidate_paths) {
         g_ptr_array_free(candidate_paths, TRUE);
-    }
-    if (seen_dsl_families) {
-        g_hash_table_unref(seen_dsl_families);
-    }
-    if (seen_paths) {
-        g_hash_table_unref(seen_paths);
     }
     for (int i = 0; i < args->n_dirs; i++)
         g_free(args->dirs[i]);
@@ -5912,6 +5610,8 @@ static gboolean start_async_dict_loading(gboolean discover_from_dirs) {
         return FALSE;
 
     LoadThreadArgs *args = g_new0(LoadThreadArgs, 1);
+    args->n_workers = (guint)CLAMP(app_settings->max_indexer_threads, 1, 16);
+    args->ignored_paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     args->discover_from_dirs = discover_from_dirs;
     args->n_dirs = discover_from_dirs ? (int)app_settings->dictionary_dirs->len : 0;
     args->dirs   = g_new(char *, args->n_dirs + 1);
@@ -5922,9 +5622,19 @@ static gboolean start_async_dict_loading(gboolean discover_from_dirs) {
     GPtrArray *manual_paths = g_ptr_array_new_with_free_func(g_free);
     for (guint i = 0; i < app_settings->dictionaries->len; i++) {
         DictConfig *cfg = g_ptr_array_index(app_settings->dictionaries, i);
-        if (!cfg || !cfg->enabled || !cfg->path || !*cfg->path) {
+        if (!cfg || !cfg->path || !*cfg->path) {
             continue;
         }
+        if (!cfg->enabled) {
+            /* Indexing it would be wasted work */
+            g_hash_table_add(args->ignored_paths, g_strdup(cfg->path));
+            continue;
+        }
+
+        if (!load_attempted_paths) {
+            load_attempted_paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+        }
+        g_hash_table_add(load_attempted_paths, g_strdup(cfg->path));
 
         if (!discover_from_dirs ||
             g_strcmp0(cfg->source, "manual") == 0 ||
@@ -5937,9 +5647,8 @@ static gboolean start_async_dict_loading(gboolean discover_from_dirs) {
     for (int i = 0; i < args->n_manual; i++) {
         args->manual_paths[i] = g_ptr_array_index(manual_paths, i);
     }
-    g_ptr_array_free(manual_paths, FALSE);
+    g_free(g_ptr_array_free(manual_paths, FALSE));
 
-    args->ignored_paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     for (guint i = 0; i < app_settings->ignored_dictionary_paths->len; i++) {
         const char *ignored_path = g_ptr_array_index(app_settings->ignored_dictionary_paths, i);
         if (ignored_path && *ignored_path) {
@@ -5958,6 +5667,7 @@ static gboolean start_async_dict_loading(gboolean discover_from_dirs) {
     }
 
     args->generation = g_atomic_int_get(&loader_generation);
+    active_load_generation = args->generation;
     dictionary_loading_in_progress = TRUE;
     GThread *thread = g_thread_new("dict-loader", dict_load_thread, args);
     g_thread_unref(thread); // fire-and-forget
@@ -6003,11 +5713,14 @@ static GtkWidget *zoom_to_restore_btn = NULL;
 
 static void app_show_window(void) {
     if (!main_window) return;
+    gboolean restore_size = is_small_scan_mode;
     is_small_scan_mode = FALSE;
     if (zoom_to_restore_btn) {
         gtk_widget_set_visible(zoom_to_restore_btn, FALSE);
     }
-    gtk_window_set_default_size(GTK_WINDOW(main_window), 1000, 650);
+    if (restore_size) {
+        gtk_window_set_default_size(GTK_WINDOW(main_window), 1000, 650);
+    }
     gtk_window_present(main_window);
 }
 
@@ -6026,15 +5739,11 @@ static void on_global_shortcut_activated(const char *activation_token, gpointer 
 }
 
 static void scan_word_callback(const char *word) {
-    g_print("[DEBUG-SCAN] scan_word_callback called with: '%s'\n", word ? word : "(null)");
     if (!word || !*word || !main_window || !search_entry) {
-        g_print("[DEBUG-SCAN] scan_word_callback returning early! word=%p, main_window=%p, search_entry=%p\n", word, main_window, search_entry);
         return;
     }
-    
+
     is_small_scan_mode = TRUE;
-    g_print("[DEBUG-SCAN] Configuring scan popup window size and state...\n");
-    
     if (gtk_window_is_maximized(main_window)) {
         gtk_window_unmaximize(main_window);
     }
@@ -6052,8 +5761,8 @@ static void scan_word_callback(const char *word) {
     }
     gtk_window_present(main_window);
 
-    g_print("[DEBUG-SCAN] Setting search entry to: '%s'\n", word);
     gtk_editable_set_text(GTK_EDITABLE(search_entry), word);
+    execute_search_now();
     reveal_search_entry(FALSE);
 }
 
@@ -6170,6 +5879,17 @@ static void on_tab_selected(AdwTabView *view, GParamSpec *pspec, gpointer user_d
             populate_search_sidebar_with_mode(query, FALSE);
         }
         populate_dict_sidebar();
+
+        g_free(last_search_query);
+        last_search_query = g_strdup(gtk_editable_get_text(GTK_EDITABLE(search_entry)));
+        if (search_execute_source_id != 0) { /* it was meant for the other tab */
+            g_source_remove(search_execute_source_id);
+            search_execute_source_id = 0;
+        }
+        update_nav_buttons_state();
+        if (find_revealer && find_bar_entry && gtk_revealer_get_reveal_child(find_revealer)) {
+            on_find_search_changed(find_bar_entry, NULL);
+        }
     }
 }
 
@@ -6725,6 +6445,7 @@ static void on_activate(GtkApplication *app, gpointer user_data) {
  * so removing sources here prevents callbacks from hitting freed objects. */
 static void on_app_shutdown(GApplication *app, gpointer user_data) {
     (void)app; (void)user_data;
+    request_loader_cancel();
     cancel_sidebar_search();
     if (search_execute_source_id != 0) {
         g_source_remove(search_execute_source_id);
@@ -6748,6 +6469,13 @@ static void on_app_shutdown(GApplication *app, gpointer user_data) {
     related_row_payloads = NULL;
 }
 
+static gboolean is_primary_instance = FALSE;
+
+static void on_app_startup(GApplication *app, gpointer user_data) {
+    (void)app; (void)user_data;
+    is_primary_instance = TRUE; /* not emitted if another instance is running */
+}
+
 static const char* dict_format_to_str(DictFormat fmt) {
     switch(fmt) {
         case DICT_FORMAT_DSL: return "DSL";
@@ -6758,8 +6486,34 @@ static const char* dict_format_to_str(DictFormat fmt) {
         case DICT_FORMAT_XDXF: return "XDXF";
         case DICT_FORMAT_DICTD: return "Dictd";
         case DICT_FORMAT_SDICT: return "Sdict";
+        case DICT_FORMAT_ZIM: return "ZIM";
+        case DICT_FORMAT_WIKI: return "Wiki";
         default: return "Unknown";
     }
+}
+
+static DictEntry *load_dictionary_entry(const char *path, const char *name) {
+    DictFormat fmt = dict_detect_format(path);
+    DictMmap *dict = dict_load_any(path, fmt, NULL, 0);
+    DictEntry *entry = create_dict_entry_from_loaded(path, fmt, dict);
+    if (entry && name && *name) {
+        g_free(entry->name);
+        entry->name = g_strdup(name);
+    }
+    return entry;
+}
+
+/* Neither listed (which includes those that are off) nor hidden by the user */
+static gboolean is_new_dictionary(const char *path, void *user_data) {
+    (void)user_data;
+    for (guint i = 0; i < app_settings->dictionaries->len; i++) {
+        DictConfig *cfg = g_ptr_array_index(app_settings->dictionaries, i);
+        if (g_strcmp0(cfg->path, path) == 0) return FALSE;
+    }
+    for (guint i = 0; i < app_settings->ignored_dictionary_paths->len; i++) {
+        if (g_strcmp0(g_ptr_array_index(app_settings->ignored_dictionary_paths, i), path) == 0) return FALSE;
+    }
+    return TRUE;
 }
 
 static int run_cli_search(const char *query, const char *in_dict) {
@@ -6771,81 +6525,31 @@ static int run_cli_search(const char *query, const char *in_dict) {
     g_print("CLI Search for: '%s'\n", query);
     if (in_dict) g_print("Filter: '%s'\n", in_dict);
 
-    /* 1. Load system dictionaries first */
-    if (app_settings && app_settings->dictionary_dirs) {
-        for (guint i = 0; i < app_settings->dictionary_dirs->len; i++) {
-            const char *dir = g_ptr_array_index(app_settings->dictionary_dirs, i);
-            DictEntry *scanned = dict_loader_scan_directory(dir);
-            if (scanned) {
-                if (!all_dicts) all_dicts = scanned;
-                else {
-                    DictEntry *last = all_dicts;
-                    while (last->next) last = last->next;
-                    last->next = scanned;
-                }
-            }
+    struct stat st;
+    if (in_dict && stat(in_dict, &st) == 0 && S_ISREG(st.st_mode)) {
+        /* 1. Only the given file */
+        all_dicts = load_dictionary_entry(in_dict, NULL);
+        if (!all_dicts) {
+            g_printerr("Could not load dictionary: %s\n", in_dict);
+            return 1;
         }
-    }
-
-    /* 1b. Load manually configured dictionaries */
-    if (app_settings && app_settings->dictionaries) {
+    } else if (app_settings) {
+        /* 1. The dictionaries of the settings, or only the one with the given name */
+        DictEntry **tail = &all_dicts;
         for (guint i = 0; i < app_settings->dictionaries->len; i++) {
             DictConfig *cfg = g_ptr_array_index(app_settings->dictionaries, i);
             if (!cfg || !cfg->enabled || !cfg->path || !*cfg->path) continue;
-
-            gboolean already_loaded = FALSE;
-            for (DictEntry *e = all_dicts; e; e = e->next) {
-                if (g_strcmp0(e->path, cfg->path) == 0) {
-                    already_loaded = TRUE;
-                    break;
-                }
-            }
-            if (!already_loaded) {
-                DictFormat fmt = dict_detect_format(cfg->path);
-                DictMmap *d = dict_load_any(cfg->path, fmt, NULL, 0);
-                if (d) {
-                    DictEntry *e = g_new0(DictEntry, 1);
-                    e->magic = 0xDEADC0DE;
-                    e->ref_count = 1;
-                    e->name = g_strdup(cfg->name ? cfg->name : "dictionary");
-                    e->path = g_strdup(cfg->path);
-                    e->dict_id = g_strdup(cfg->id);
-                    e->format = fmt;
-                    e->dict = d;
-                    e->next = all_dicts;
-                    all_dicts = e;
-                }
-            }
+            if (in_dict && g_strcmp0(cfg->name, in_dict) != 0 && g_strcmp0(cfg->path, in_dict) != 0) continue;
+            *tail = load_dictionary_entry(cfg->path, cfg->name);
+            if (*tail) tail = &(*tail)->next;
         }
-    }
 
-    /* 2. If in_dict is a path to a file, load it specifically if not present */
-    if (in_dict && dict_detect_format(in_dict) != DICT_FORMAT_UNKNOWN) {
-        struct stat st;
-        if (stat(in_dict, &st) == 0 && S_ISREG(st.st_mode)) {
-            gboolean already_loaded = FALSE;
-            for (DictEntry *e = all_dicts; e; e = e->next) {
-                if (g_strcmp0(e->path, in_dict) == 0) {
-                    already_loaded = TRUE;
-                    break;
-                }
-            }
-            if (!already_loaded) {
-                DictFormat fmt = dict_detect_format(in_dict);
-                DictMmap *d = dict_load_any(in_dict, fmt, NULL, 0);
-                if (d) {
-                    DictEntry *e = g_new0(DictEntry, 1);
-                    e->magic = 0xDEADC0DE;
-                    e->ref_count = 1;
-                    const char *slash = strrchr(in_dict, '/');
-                    e->name = g_strdup(slash ? slash + 1 : in_dict);
-                    e->path = g_strdup(in_dict);
-                    e->format = fmt;
-                    e->dict = d;
-                    e->next = all_dicts;
-                    all_dicts = e;
-                    g_print("Loaded dictionary: %s\n", in_dict);
-                }
+        /* 2. Files in the watched folders that are not in the settings yet */
+        if (!in_dict || !all_dicts) {
+            for (guint i = 0; i < app_settings->dictionary_dirs->len; i++) {
+                *tail = dict_loader_scan_directory(g_ptr_array_index(app_settings->dictionary_dirs, i),
+                                                   is_new_dictionary, NULL);
+                while (*tail) tail = &(*tail)->next;
             }
         }
     }
@@ -6855,18 +6559,19 @@ static int run_cli_search(const char *query, const char *in_dict) {
     int total_found = 0;
 
     for (DictEntry *e = all_dicts; e; e = e->next) {
-        if (!e->dict) continue;
+        if (!e->dict || !e->dict->index) continue; /* Wikipedia has no index */
 
         /* Filter by name or path if in_dict is set */
         if (in_dict) {
-            if (g_strcmp0(e->name, in_dict) != 0 && g_strcmp0(e->path, in_dict) != 0) {
+            if (g_strcmp0(e->name, in_dict) != 0 && g_strcmp0(e->path, in_dict) != 0 &&
+                g_strcmp0(e->dict->name, in_dict) != 0) {
                 continue;
             }
         }
 
         g_print("Searching in: %s... ", e->name);
         size_t pos = flat_index_search(e->dict->index, normalized_query);
-        g_print("Result: %zd\n", pos);
+        g_print("%s\n", pos == (size_t)-1 ? "no match" : "found");
         gboolean dict_header_printed = FALSE;
 
         while (pos != (size_t)-1) {
@@ -7012,6 +6717,7 @@ int main(int argc, char *argv[]) {
     char *in_dict = NULL;
     gboolean force_cli = FALSE;
     gboolean trigger_scan_cli = FALSE;
+    const char *gui_path = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (g_str_has_prefix(argv[i], "--in-dict=")) {
@@ -7027,27 +6733,29 @@ int main(int argc, char *argv[]) {
         } else if (argv[i][0] == '-') {
             // Ignore other flags for now or handle them
         } else {
-            if (!cli_query) cli_query = argv[i];
-            // If it doesn't look like a path, it's a query
+            // A folder or a dictionary file is opened; anything else is a query
             struct stat st;
-            if (stat(argv[i], &st) != 0 || !S_ISDIR(st.st_mode)) {
+            if (!gui_path && !cli_query && stat(argv[i], &st) == 0 &&
+                (S_ISDIR(st.st_mode) || dict_detect_format(argv[i]) != DICT_FORMAT_UNKNOWN)) {
+                gui_path = argv[i];
+            } else if (!cli_query) {
+                cli_query = argv[i];
                 force_cli = TRUE;
             }
         }
     }
 
     if (force_cli && trigger_scan_cli && !cli_query) {
-        gchar *std_out = NULL;
-        if (g_spawn_command_line_sync("wl-paste -p", &std_out, NULL, NULL, NULL) && std_out && *std_out) {
-            cli_query = g_strdup(std_out);
-        } else if (g_spawn_command_line_sync("wl-paste", &std_out, NULL, NULL, NULL) && std_out && *std_out) {
-            cli_query = g_strdup(std_out);
-        } else if (g_spawn_command_line_sync("xclip -o -selection primary", &std_out, NULL, NULL, NULL) && std_out && *std_out) {
-            cli_query = g_strdup(std_out);
-        } else if (g_spawn_command_line_sync("xclip -o -selection clipboard", &std_out, NULL, NULL, NULL) && std_out && *std_out) {
-            cli_query = g_strdup(std_out);
+        static const char *const commands[] = {
+            "wl-paste -p", "wl-paste", "xclip -o -selection primary", "xclip -o -selection clipboard"
+        };
+        for (guint i = 0; i < G_N_ELEMENTS(commands) && !cli_query; i++) {
+            gchar *std_out = NULL;
+            if (g_spawn_command_line_sync(commands[i], &std_out, NULL, NULL, NULL) && std_out && *std_out) {
+                cli_query = g_steal_pointer(&std_out);
+            }
+            g_free(std_out);
         }
-        g_free(std_out);
 
         if (cli_query) {
             free_cli_query = TRUE;
@@ -7060,6 +6768,9 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    if (force_cli && !cli_query && gui_path) {
+        cli_query = (char *)gui_path; /* asked to search for it after all */
+    }
     if (force_cli && cli_query) {
         int ret = run_cli_search(cli_query, in_dict);
         /* Cleanup and exit */
@@ -7070,29 +6781,13 @@ int main(int argc, char *argv[]) {
         return ret;
     }
 
-    /* Legacy single file/dir loading for GUI mode */
-    if (argc > 1 && !force_cli) {
+    /* A file or folder given on the command line is opened instead of the library */
+    if (gui_path && !getenv("DICTION_SCAN_ONLY")) {
         struct stat st;
-        if (stat(argv[1], &st) == 0) {
-            if (S_ISDIR(st.st_mode)) {
-                all_dicts = dict_loader_scan_directory(argv[1]);
-            } else {
-                DictFormat fmt = dict_detect_format(argv[1]);
-                DictMmap *d = dict_load_any(argv[1], fmt, NULL, 0);
-                if (d) {
-                    DictEntry *e = g_new0(DictEntry, 1);
-                    e->magic = 0xDEADC0DE;
-                    e->ref_count = 1;
-                    const char *slash = strrchr(argv[1], '/');
-                    const char *base = slash ? slash + 1 : argv[1];
-                    e->name = g_strdup(base);
-                    e->path = g_strdup(argv[1]);
-                    e->dict_id = settings_make_dictionary_id(e->path);
-                    e->format = fmt;
-                    e->dict = d;
-                    all_dicts = e;
-                }
-            }
+        if (stat(gui_path, &st) == 0) {
+            all_dicts = S_ISDIR(st.st_mode) ? dict_loader_scan_directory(gui_path, NULL, NULL)
+                                            : load_dictionary_entry(gui_path, NULL);
+            opened_from_argument = all_dicts != NULL;
         }
     }
     /* No else: settings-based dirs are loaded async in on_activate */
@@ -7108,7 +6803,7 @@ int main(int argc, char *argv[]) {
             g_printerr("[SCAN_ONLY] No directory provided to scan.\n");
             return 1;
         }
-        DictEntry *head = dict_loader_scan_directory(scan_dir);
+        DictEntry *head = dict_loader_scan_directory(scan_dir, NULL, NULL);
         for (DictEntry *e = head; e; e = e->next) {
             g_printerr("[SCAN_ONLY] name='%s' path='%s'\n",
                         e->name ? e->name : "(null)", e->path ? e->path : "(null)");
@@ -7135,20 +6830,25 @@ int main(int argc, char *argv[]) {
     g_action_map_add_action(G_ACTION_MAP(app), G_ACTION(scan_action));
     g_object_unref(scan_action);
 
+    g_signal_connect(app, "startup", G_CALLBACK(on_app_startup), NULL);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
     g_signal_connect(app, "command-line", G_CALLBACK(on_command_line), NULL);
     g_signal_connect(app, "shutdown", G_CALLBACK(on_app_shutdown), NULL);
 
     int status = g_application_run(G_APPLICATION(app), argc, argv);
 
-    // Save settings on exit
-    if (app_settings) {
-        settings_save(app_settings);
-        settings_free(app_settings);
-    }
     scan_popup_destroy();
     tray_icon_destroy();
     global_shortcut_destroy();
+    // Save settings on exit. A second instance only passed its arguments on; its
+    // copy of the settings may be older than what the first one saved.
+    if (app_settings) {
+        AppSettings *settings = g_steal_pointer(&app_settings);
+        if (is_primary_instance) {
+            settings_save(settings);
+        }
+        settings_free(settings);
+    }
     if (search_execute_source_id != 0) {
         g_source_remove(search_execute_source_id);
     }

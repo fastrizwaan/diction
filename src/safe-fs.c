@@ -13,6 +13,12 @@
 #include <errno.h>
 #include <stdarg.h>
 
+static gboolean is_inside(const char *path, const char *dir) {
+    size_t len = strlen(dir);
+    while (len > 1 && dir[len - 1] == '/') len--;
+    return strncmp(path, dir, len) == 0 && (path[len] == '/' || path[len] == '\0');
+}
+
 gboolean safe_fs_is_allowed(const char *path) {
     if (!path) return FALSE;
     char *abs_path = g_canonicalize_filename(path, NULL);
@@ -23,10 +29,10 @@ gboolean safe_fs_is_allowed(const char *path) {
     const char *tmp = g_get_tmp_dir();
     
     gboolean allowed = FALSE;
-    if (g_str_has_prefix(abs_path, cache) ||
-        g_str_has_prefix(abs_path, config) ||
-        g_str_has_prefix(abs_path, data) ||
-        g_str_has_prefix(abs_path, tmp) ||
+    if (is_inside(abs_path, cache) ||
+        is_inside(abs_path, config) ||
+        is_inside(abs_path, data) ||
+        is_inside(abs_path, tmp) ||
         g_str_has_prefix(abs_path, "/tmp/")) {
         allowed = TRUE;
     }

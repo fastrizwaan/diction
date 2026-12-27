@@ -386,11 +386,11 @@ static gboolean classify_search_candidate(const char *query_key,
         return FALSE;
     }
 
-    if (query_len >= 3 && strlen(candidate_key) > 32) {
+    guint candidate_len = utf8_length_or_bytes(candidate_key);
+    if (candidate_len > 32) {
         return FALSE; // skip expensive fuzzy early
     }
 
-    guint candidate_len = utf8_length_or_bytes(candidate_key);
     guint length_delta = candidate_len > query_len ? candidate_len - query_len : query_len - candidate_len;
     if (length_delta > MAX(6U, query_len)) {
         return FALSE;

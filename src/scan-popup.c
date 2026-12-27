@@ -12,6 +12,10 @@ static GdkClipboard *primary_clipboard = NULL;
 static GdkClipboard *regular_clipboard = NULL;
 static char *last_primary_text = NULL;
 static char *last_clipboard_text = NULL;
+/* The first text read is what was selected before scanning began: remember it,
+ * but do not pop up for it. */
+static gboolean primary_primed = FALSE;
+static gboolean clipboard_primed = FALSE;
 static guint poll_source_id = 0;
 
 typedef enum {
@@ -36,18 +40,18 @@ static char *trim_whitespace(char *str) {
 }
 
 static gboolean scan_popup_try_show_for_word(const char *word) {
-    g_print("[DEBUG-SCAN] scan_popup_try_show_for_word() called with: '%s'\n", word ? word : "(null)");
+    g_debug("scan_popup_try_show_for_word() called with: '%s'", word ? word : "(null)");
     if (!word || !*word || !scan_word_callback) return FALSE;
 
     char *word_copy = g_strdup(word);
     char *clean_word = trim_whitespace(word_copy);
     if (!*clean_word) {
         g_free(word_copy);
-        g_print("[DEBUG-SCAN] clean_word was empty after trimming.\n");
+        g_debug("clean_word was empty after trimming.");
         return FALSE;
     }
 
-    g_print("[DEBUG-SCAN] Calling scan_word_callback with: '%s'\n", clean_word);
+    g_debug("Calling scan_word_callback with: '%s'", clean_word);
     scan_word_callback(clean_word);
     g_free(word_copy);
 
@@ -116,7 +120,9 @@ static gboolean scan_source_enabled(ScanReadMode mode) {
 }
 
 static void read_clipboard_auto(GdkClipboard *clipboard, ScanReadMode mode) {
-    if (clipboard && scan_word_callback && scan_source_enabled(mode) && scan_modifier_satisfied()) {
+    /* Text selected or copied inside of our own window is not looked up */
+    if (clipboard && scan_word_callback && !gdk_clipboard_get_content(clipboard) &&
+        scan_source_enabled(mode) && scan_modifier_satisfied()) {
         gdk_clipboard_read_text_async(clipboard, NULL,
                                       on_clipboard_read,
                                       GINT_TO_POINTER(mode));
@@ -124,13 +130,13 @@ static void read_clipboard_auto(GdkClipboard *clipboard, ScanReadMode mode) {
 }
 
 static void read_regular_clipboard_manual(void) {
-    g_print("[DEBUG-SCAN] read_regular_clipboard_manual() called.\n");
+    g_debug("read_regular_clipboard_manual() called.");
     if (regular_clipboard && scan_word_callback) {
-        g_print("[DEBUG-SCAN] Triggering regular clipboard read...\n");
+        g_debug("Triggering regular clipboard read...");
         gdk_clipboard_read_text_async(regular_clipboard, NULL,
                                       on_clipboard_read, GINT_TO_POINTER(SCAN_READ_MANUAL_CLIPBOARD));
     } else {
-        g_print("[DEBUG-SCAN] Regular clipboard or callback NULL.\n");
+        g_debug("Regular clipboard or callback NULL.");
     }
 }
 
@@ -139,7 +145,7 @@ static void on_clipboard_read(GObject *source_object, GAsyncResult *res, gpointe
     GdkClipboard *clip = GDK_CLIPBOARD(source_object);
     char *text = gdk_clipboard_read_text_finish(clip, res, NULL);
     
-    g_print("[DEBUG-SCAN] on_clipboard_read() completed. Mode: %d. Text: '%s'\n", mode, text ? text : "(null)");
+    g_debug("on_clipboard_read() completed. Mode: %d. Text: '%s'", mode, text ? text : "(null)");
     
     if (text && *text) {
         if ((mode == SCAN_READ_AUTO_PRIMARY || mode == SCAN_READ_AUTO_CLIPBOARD) &&
@@ -148,21 +154,20 @@ static void on_clipboard_read(GObject *source_object, GAsyncResult *res, gpointe
             return;
         }
 
-        if (mode == SCAN_READ_AUTO_PRIMARY &&
-            (!last_primary_text || g_strcmp0(last_primary_text, text) != 0)) {
-            g_free(last_primary_text);
-            last_primary_text = g_strdup(text);
-            
-            // Only trigger if enabled
-            if (scan_enabled) {
-                (void)scan_popup_try_show_for_word(text);
-            }
-        } else if (mode == SCAN_READ_AUTO_CLIPBOARD &&
-                   (!last_clipboard_text || g_strcmp0(last_clipboard_text, text) != 0)) {
-            g_free(last_clipboard_text);
-            last_clipboard_text = g_strdup(text);
-            if (scan_enabled) {
-                (void)scan_popup_try_show_for_word(text);
+        if (mode == SCAN_READ_AUTO_PRIMARY || mode == SCAN_READ_AUTO_CLIPBOARD) {
+            gboolean is_primary = mode == SCAN_READ_AUTO_PRIMARY;
+            char **last_text = is_primary ? &last_primary_text : &last_clipboard_text;
+            gboolean *primed = is_primary ? &primary_primed : &clipboard_primed;
+            /* Holding the modifier key is a request in itself */
+            gboolean show = *primed || (settings_ref &&
+                                        g_strcmp0(settings_ref->scan_modifier_key, "none") != 0);
+            *primed = TRUE;
+            if (g_strcmp0(*last_text, text) != 0) {
+                g_free(*last_text);
+                *last_text = g_strdup(text);
+                if (show) {
+                    (void)scan_popup_try_show_for_word(text);
+                }
             }
         } else if (mode == SCAN_READ_MANUAL_PRIMARY) {
             if (!scan_popup_try_show_for_word(text)) {
@@ -173,6 +178,10 @@ static void on_clipboard_read(GObject *source_object, GAsyncResult *res, gpointe
         }
     } else if (mode == SCAN_READ_MANUAL_PRIMARY) {
         read_regular_clipboard_manual();
+    } else if (mode == SCAN_READ_AUTO_PRIMARY) {
+        primary_primed = TRUE;
+    } else if (mode == SCAN_READ_AUTO_CLIPBOARD) {
+        clipboard_primed = TRUE;
     }
     g_free(text);
 }
@@ -243,6 +252,10 @@ void scan_popup_destroy(void) {
 }
 
 void scan_popup_set_enabled(gboolean enabled) {
+    if (enabled && !scan_enabled) {
+        primary_primed = FALSE;
+        clipboard_primed = FALSE;
+    }
     scan_enabled = enabled;
 }
 
@@ -252,13 +265,10 @@ gboolean scan_popup_is_enabled(void) {
 
 static gboolean delayed_clipboard_read_cb(gpointer data) {
     GApplication *app = g_application_get_default();
-    if (!app) return G_SOURCE_CONTINUE;
-    
-    GtkWindow *win = gtk_application_get_active_window(GTK_APPLICATION(app));
-    if (!win) return G_SOURCE_CONTINUE;
+    GtkWindow *win = app ? gtk_application_get_active_window(GTK_APPLICATION(app)) : NULL;
 
-    if (gtk_window_is_active(win)) {
-        g_print("[DEBUG-SCAN] Window is now active, triggering GTK clipboard read...\n");
+    if (win && gtk_window_is_active(win)) {
+        g_debug("Window is now active, triggering GTK clipboard read...");
         if (primary_clipboard && scan_word_callback) {
             gdk_clipboard_read_text_async(primary_clipboard, NULL,
                                           on_clipboard_read,
@@ -272,7 +282,7 @@ static gboolean delayed_clipboard_read_cb(gpointer data) {
     // Check timeout to prevent infinite loop (try for 2 seconds)
     gint *attempts = (gint *)data;
     if (++(*attempts) > 20) {
-        g_print("[DEBUG-SCAN] Timeout waiting for window focus. Forcing read anyway.\n");
+        g_debug("Timeout waiting for window focus. Forcing read anyway.");
         if (primary_clipboard && scan_word_callback) {
             gdk_clipboard_read_text_async(primary_clipboard, NULL,
                                           on_clipboard_read,
@@ -287,7 +297,7 @@ static gboolean delayed_clipboard_read_cb(gpointer data) {
 }
 
 void scan_popup_trigger_manual(void) {
-    g_print("[DEBUG-SCAN] scan_popup_trigger_manual() called.\n");
+    g_debug("scan_popup_trigger_manual() called.");
     
     char *text = NULL;
     /* Not gdk_clipboard_is_local(): it is also TRUE before the first offer
@@ -314,17 +324,17 @@ void scan_popup_trigger_manual(void) {
             g_free(std_out);
         }
     } else {
-        g_print("[DEBUG-SCAN] We own the clipboard locally. Skipping wl-paste to avoid deadlock.\n");
+        g_debug("We own the clipboard locally. Skipping wl-paste to avoid deadlock.");
     }
 
     if (text) {
-        g_print("[DEBUG-SCAN] Got text from wl-paste/xclip: '%s'\n", text);
+        g_debug("Got text from wl-paste/xclip: '%s'", text);
         (void)scan_popup_try_show_for_word(text);
         g_free(text);
         return;
     }
 
-    g_print("[DEBUG-SCAN] Falling back to GTK clipboard. Waiting for window focus...\n");
+    g_debug("Falling back to GTK clipboard. Waiting for window focus...");
     gint *attempts = g_new0(gint, 1);
     g_timeout_add_full(G_PRIORITY_DEFAULT, 100, delayed_clipboard_read_cb, attempts, g_free);
 }

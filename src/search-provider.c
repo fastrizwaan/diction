@@ -68,6 +68,7 @@ static void on_settings_changed(GFileMonitor *monitor, GFile *file, GFile *other
     (void)monitor; (void)file; (void)other_file; (void)user_data;
     if (event_type == G_FILE_MONITOR_EVENT_CHANGED || 
         event_type == G_FILE_MONITOR_EVENT_CREATED || 
+        event_type == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT ||
         event_type == G_FILE_MONITOR_EVENT_DELETED) {
         if (active_dicts) {
             g_ptr_array_free(active_dicts, TRUE);
@@ -80,49 +81,47 @@ static void on_settings_changed(GFileMonitor *monitor, GFile *file, GFile *other
     }
 }
 
+static gboolean should_load_scanned(const char *path, void *user_data) {
+    (void)user_data;
+    return settings_dictionary_enabled_by_path(app_settings, path, TRUE) &&
+           !settings_is_dictionary_ignored(app_settings, path);
+}
+
+static gboolean is_loaded(const char *path) {
+    for (guint i = 0; i < active_dicts->len; i++) {
+        for (DictEntry *e = g_ptr_array_index(active_dicts, i); e; e = e->next) {
+            if (settings_paths_are_equivalent(e->path, path)) return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static void load_dictionaries(void) {
     if (active_dicts) return;
     
     app_settings = settings_load();
     active_dicts = g_ptr_array_new_with_free_func((GDestroyNotify)dict_loader_free_list);
     
-    if (!app_settings) return;
-    
-    if (app_settings->dictionary_dirs) {
-        for (guint i = 0; i < app_settings->dictionary_dirs->len; i++) {
-            const char *dir_path = g_ptr_array_index(app_settings->dictionary_dirs, i);
-            DictEntry *head = dict_loader_scan_directory(dir_path);
-            if (head) {
-                DictEntry *curr = head;
-                while (curr) {
-                    if (settings_dictionary_enabled_by_path(app_settings, curr->path, TRUE)) {
-                        if (!curr->dict) {
-                            curr->dict = dict_load_any(curr->path, curr->format, NULL, 0);
-                        }
-                    }
-                    curr = curr->next;
-                }
-                g_ptr_array_add(active_dicts, head);
-            }
-        }
+    for (guint i = 0; i < app_settings->dictionary_dirs->len; i++) {
+        DictEntry *head = dict_loader_scan_directory(g_ptr_array_index(app_settings->dictionary_dirs, i),
+                                                     should_load_scanned, NULL);
+        if (head) g_ptr_array_add(active_dicts, head);
     }
     
-    // Load manual/imported dictionaries not covered by directory scans
-    if (app_settings->dictionaries) {
-        for (guint i = 0; i < app_settings->dictionaries->len; i++) {
-            DictConfig *cfg = g_ptr_array_index(app_settings->dictionaries, i);
-            if (cfg && cfg->enabled && (g_strcmp0(cfg->source, "manual") == 0 || g_strcmp0(cfg->source, "imported") == 0)) {
-                DictEntry *entry = g_new0(DictEntry, 1);
-                entry->magic = 0xDEADC0DE;
-                entry->ref_count = 1;
-                entry->path = g_strdup(cfg->path);
-                entry->dict_id = g_strdup(cfg->id);
-                entry->name = g_strdup(cfg->name);
-                entry->format = cfg->format;
-                entry->dict = dict_load_any(entry->path, entry->format, NULL, 0);
-                g_ptr_array_add(active_dicts, entry);
-            }
-        }
+    // Dictionaries that were added one by one, outside of the watched folders
+    for (guint i = 0; i < app_settings->dictionaries->len; i++) {
+        DictConfig *cfg = g_ptr_array_index(app_settings->dictionaries, i);
+        if (!cfg->enabled || g_strcmp0(cfg->source, "directory") == 0 || is_loaded(cfg->path)) continue;
+
+        DictEntry *entry = g_new0(DictEntry, 1);
+        entry->magic = 0xDEADC0DE;
+        entry->ref_count = 1;
+        entry->path = g_strdup(cfg->path);
+        entry->dict_id = g_strdup(cfg->id);
+        entry->name = g_strdup(cfg->name);
+        entry->format = dict_detect_format(cfg->path);
+        entry->dict = dict_load_any(entry->path, entry->format, NULL, 0);
+        g_ptr_array_add(active_dicts, entry);
     }
 }
 

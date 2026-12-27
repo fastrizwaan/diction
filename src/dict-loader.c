@@ -20,6 +20,8 @@
 #include "dictzip.h"
 #include "dict-dsl-scanner.h"
 #include <errno.h>
+#define DICT_SCAN_MAX_DEPTH 10
+
 volatile gboolean g_emfile_hit = FALSE;
 
 extern GMutex dict_loader_mutex;
@@ -239,10 +241,6 @@ static gboolean file_exists_at(const char *path) {
     return path && access(path, F_OK) == 0;
 }
 
-static gboolean is_dsl_family_path(const char *path) {
-    return ends_with_ci(path, ".dsl") || ends_with_ci(path, ".dsl.dz");
-}
-
 static char *dsl_family_key(const char *path) {
     if (ends_with_ci(path, ".dsl.dz")) {
         return g_strndup(path, strlen(path) - 3);
@@ -282,42 +280,6 @@ static char *dsl_fallback_variant(const char *preferred_path) {
 }
 
 /* ── format detection ────────────────────────────────────── */
-
-#if 0
-static int is_xdxf_archive(const char *path, char *out_xdxf, size_t out_sz) {
-    struct archive *a = archive_read_new();
-    struct archive_entry *entry;
-    int found = 0;
-
-    archive_read_support_format_tar(a);
-    archive_read_support_format_zip(a);
-    archive_read_support_filter_bzip2(a);
-    archive_read_support_filter_gzip(a);
-    archive_read_support_filter_xz(a);
-
-    if (archive_read_open_filename(a, path, 10240) != ARCHIVE_OK) {
-        archive_read_free(a);
-        return 0;
-    }
-
-    while (archive_read_next_header(a, &entry) == ARCHIVE_OK) {
-        const char *name = archive_entry_pathname(entry);
-        if (name && (ends_with_ci(name, ".xdxf") || ends_with_ci(name, ".xdxf.dz"))) {
-            found = 1;
-            if (out_xdxf && out_sz > 0) {
-                strncpy(out_xdxf, name, out_sz - 1);
-                out_xdxf[out_sz - 1] = '\0';
-            }
-            break;
-        }
-        archive_read_data_skip(a);
-    }
-
-    archive_read_close(a);
-    archive_read_free(a);
-    return found;
-}
-#endif
 
 DictFormat dict_detect_format(const char *path) {
     if (ends_with_ci(path, ".dsl.dz") || ends_with_ci(path, ".dsl"))
@@ -524,339 +486,218 @@ DictMmap* dict_load_any(const char *path, DictFormat fmt, volatile gint *cancel_
 
 /* ── directory scanner ───────────────────────────────────── */
 
+/* State shared by all folders of one discovery run. */
 typedef struct {
-    char *path;
-    DictFormat format;
-    char *name;
-} DictCandidate;
+    GPtrArray *paths;
+    GHashTable *seen_paths;     /* also holds the .dsl name of every .dsl.dz */
+    GHashTable *visited_dirs;   /* "device:inode", so linked folders end */
+    volatile gint *cancel_flag;
+    gint expected_generation;
+} CollectState;
 
-static DictCandidate *dict_candidate_new(const char *path, DictFormat fmt) {
-    DictCandidate *c = g_new0(DictCandidate, 1);
-    c->path = g_strdup(path);
-    c->format = fmt;
-    c->name = basename_noext(path);
-    return c;
+static gboolean collect_cancelled(const CollectState *state) {
+    return state->cancel_flag &&
+           g_atomic_int_get(state->cancel_flag) != state->expected_generation;
 }
 
-static void dict_candidate_free(DictCandidate *c) {
-    if (!c) return;
-    g_free(c->path);
-    g_free(c->name);
-    g_free(c);
-}
+static void collect_file(CollectState *state, const char *path) {
+    DictFormat fmt = dict_detect_format(path);
+    if (fmt == DICT_FORMAT_UNKNOWN) return;
 
-static void scan_recursive(const char *dirpath,
-                           GList **candidates_out,
-                           GHashTable *seen_dsl_families,
-                           volatile gint *cancel_flag,
-                           gint expected_generation,
-                           int depth) {
-    if (depth > 10) return;
-    if (cancel_flag && g_atomic_int_get(cancel_flag) != expected_generation) return;
-
-    GDir *dir = g_dir_open(dirpath, 0, NULL);
-    if (!dir) return;
-
-    const char *name;
-    while ((name = g_dir_read_name(dir)) != NULL) {
-        if (cancel_flag && g_atomic_int_get(cancel_flag) != expected_generation) break;
-        if (name[0] == '.') continue;
-
-        char *full = g_build_filename(dirpath, name, NULL);
-        
-        gboolean is_dir = g_file_test(full, G_FILE_TEST_IS_DIR);
-
-        if (is_dir) {
-            /* Skip extracted resource folders */
-            if (!ends_with_ci(full, ".files") &&
-                !ends_with_ci(full, ".dsl.files") &&
-                !ends_with_ci(full, ".dsl.dz.files")) {
-                scan_recursive(full, candidates_out, seen_dsl_families, cancel_flag, expected_generation, depth + 1);
-            }
-            g_free(full);
-            continue;
-        }
-
-        DictFormat fmt = dict_detect_format(full);
-        if (fmt == DICT_FORMAT_UNKNOWN) {
-            g_free(full);
-            continue;
-        }
-
-        const char *load_path = full;
-        char *family_key = NULL;
-
-        if (fmt == DICT_FORMAT_DSL && is_dsl_family_path(full)) {
-            char *preferred = dsl_preferred_variant(full);
-            family_key = dsl_family_key(full);
-            if (seen_dsl_families && g_hash_table_contains(seen_dsl_families, family_key)) {
-                g_free(family_key);
-                g_free(preferred);
-                g_free(full);
-                continue;
-            }
-            if (seen_dsl_families) g_hash_table_add(seen_dsl_families, family_key);
-            else g_free(family_key);
-            
-            load_path = preferred;
-        }
-
-        *candidates_out = g_list_prepend(*candidates_out, dict_candidate_new(load_path, fmt));
-        if (load_path != full) g_free((char*)load_path);
-        g_free(full);
+    /* foo.dsl and foo.dsl.dz are the same dictionary */
+    char *key = fmt == DICT_FORMAT_DSL ? dsl_family_key(path) : g_strdup(path);
+    if (g_hash_table_add(state->seen_paths, key)) {
+        g_ptr_array_add(state->paths,
+                        fmt == DICT_FORMAT_DSL ? dsl_preferred_variant(path) : g_strdup(path));
     }
-
-    g_dir_close(dir);
 }
 
-static void discover_with_find(const char *dirpath, GList **candidates_out, volatile gint *cancel_flag, gint expected_generation, GCancellable *cancellable) {
-    char *expanded = NULL;
-    if (dirpath[0] == '~') {
-        expanded = g_build_filename(g_get_home_dir(), dirpath + 1, NULL);
-    } else {
-        expanded = g_canonicalize_filename(dirpath, NULL);
+static gboolean collect_should_skip_dir(const char *name) {
+    static const char *const skipped[] = { "node_modules", "__pycache__", "build", "dist" };
+    if (ends_with_ci(name, ".files")) return TRUE; /* extracted resources */
+    for (gsize i = 0; i < G_N_ELEMENTS(skipped); i++) {
+        if (strcmp(name, skipped[i]) == 0) return TRUE;
     }
+    return FALSE;
+}
 
-    const char *argv[] = { "find", expanded, "-maxdepth", "10",
-                           "-mindepth", "1",
-                           "(", "-name", ".*", "-o", "(", "-type", "d", "-iname", "*.files", ")", ")", "-prune",
-                           "-o", "-type", "f", "-print", NULL };
-    
-    GError *err = NULL;
-    GSubprocessLauncher *launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
-    GSubprocess *sub = g_subprocess_launcher_spawnv(launcher, (const gchar * const *)argv, &err);
-    g_object_unref(launcher);
-    g_free(expanded);
-    
-    if (!sub) {
-        if (err) g_error_free(err);
+static void collect_directory(CollectState *state, const char *dirpath, int depth) {
+    if (depth > DICT_SCAN_MAX_DEPTH || collect_cancelled(state)) return;
+
+    struct stat st;
+    if (stat(dirpath, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    if (!g_hash_table_add(state->visited_dirs,
+                          g_strdup_printf("%llu:%llu", (unsigned long long)st.st_dev,
+                                          (unsigned long long)st.st_ino))) {
         return;
     }
 
-    GInputStream *stdout_stream = g_subprocess_get_stdout_pipe(sub);
-    GDataInputStream *dstream = g_data_input_stream_new(stdout_stream);
+    DIR *dir = opendir(dirpath);
+    if (!dir) return;
 
-    GHashTable *seen_dsl_families = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    char *line = NULL;
-    gsize line_len = 0;
-
-    while ((line = g_data_input_stream_read_line_utf8(dstream, &line_len, cancellable, NULL)) != NULL) {
-        if (cancel_flag && g_atomic_int_get(cancel_flag) != expected_generation) {
-            g_free(line);
-            break;
-        }
-
-        if (line[0] == '\0') {
-            g_free(line);
-            continue;
-        }
-
-        DictFormat fmt = dict_detect_format(line);
-        fprintf(stderr, "[LOADER] Found file: %s (format=%d)\n", line, fmt);
-        if (fmt == DICT_FORMAT_UNKNOWN) {
-            g_free(line);
-            continue;
-        }
-
-        const char *load_path = line;
-        char *family_key = NULL;
-
-        if (fmt == DICT_FORMAT_DSL && is_dsl_family_path(line)) {
-            char *preferred = dsl_preferred_variant(line);
-            family_key = dsl_family_key(line);
-            if (g_hash_table_contains(seen_dsl_families, family_key)) {
-                g_free(family_key);
-                g_free(preferred);
-                g_free(line);
-                continue;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL && !collect_cancelled(state)) {
+        const char *name = ent->d_name;
+        if (name[0] == '.') continue;
+        if (!g_utf8_validate(name, -1, NULL)) {
+            /* Settings are stored as JSON, which cannot hold such a path */
+            if (dict_detect_format(name) != DICT_FORMAT_UNKNOWN) {
+                fprintf(stderr, "[LOADER] Skipping a file in %s: its name is not valid UTF-8\n", dirpath);
             }
-            g_hash_table_add(seen_dsl_families, family_key);
-            load_path = preferred;
+            continue;
         }
 
-        *candidates_out = g_list_prepend(*candidates_out, dict_candidate_new(load_path, fmt));
-        if (load_path != line) g_free((char*)load_path);
-        g_free(line);
+        char *full = g_build_filename(dirpath, name, NULL);
+        gboolean is_dir = ent->d_type == DT_DIR;
+        gboolean is_file = ent->d_type == DT_REG;
+        if (ent->d_type == DT_LNK || ent->d_type == DT_UNKNOWN) {
+            is_dir = stat(full, &st) == 0 && S_ISDIR(st.st_mode);
+            is_file = !is_dir && dict_detect_format(name) != DICT_FORMAT_UNKNOWN &&
+                      stat(full, &st) == 0 && S_ISREG(st.st_mode);
+        }
+
+        if (is_dir) {
+            if (!collect_should_skip_dir(name)) {
+                collect_directory(state, full, depth + 1);
+            }
+        } else if (is_file) {
+            collect_file(state, full);
+        }
+        g_free(full);
     }
-    
-    g_subprocess_force_exit(sub);
-    g_object_unref(dstream);
-    g_object_unref(sub);
-    g_hash_table_unref(seen_dsl_families);
+    closedir(dir);
 }
 
+static gint compare_paths(gconstpointer a, gconstpointer b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
 
-DictEntry* dict_loader_scan_directory(const char *dirpath) {
-    GList *candidates = NULL;
-    GHashTable *seen_dsl_families = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    scan_recursive(dirpath, &candidates, seen_dsl_families, NULL, 0, 0);
-    g_hash_table_destroy(seen_dsl_families);
-    
-    candidates = g_list_reverse(candidates);
+GPtrArray *dict_loader_collect_files(char **paths, int n_paths,
+                                     volatile gint *cancel_flag, gint expected_generation) {
+    CollectState state = {
+        .paths = g_ptr_array_new_with_free_func(g_free),
+        .seen_paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL),
+        .visited_dirs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL),
+        .cancel_flag = cancel_flag,
+        .expected_generation = expected_generation,
+    };
+
+    for (int i = 0; i < n_paths; i++) {
+        if (!paths[i] || !*paths[i]) continue;
+        char *root = paths[i][0] == '~'
+            ? g_build_filename(g_get_home_dir(), paths[i] + 1, NULL)
+            : g_canonicalize_filename(paths[i], NULL);
+        if (g_file_test(root, G_FILE_TEST_IS_DIR)) {
+            collect_directory(&state, root, 0);
+        } else if (file_exists_at(root)) {
+            collect_file(&state, root);
+        }
+        g_free(root);
+    }
+
+    /* readdir() returns files in no useful order */
+    g_ptr_array_sort(state.paths, compare_paths);
+    g_hash_table_unref(state.seen_paths);
+    g_hash_table_unref(state.visited_dirs);
+    return state.paths;
+}
+
+/* Loads one discovered file, or its .dsl/.dsl.dz twin when that fails. */
+static DictEntry *load_collected_file(const char *path, volatile gint *cancel_flag, gint expected_generation) {
+    char *final_path = g_strdup(path);
+    DictMmap *loaded = dict_load_any(path, dict_detect_format(path), cancel_flag, expected_generation);
+    if (!loaded) {
+        char *fallback = dsl_fallback_variant(path);
+        if (fallback) {
+            loaded = dict_load_any(fallback, dict_detect_format(fallback), cancel_flag, expected_generation);
+            g_free(final_path);
+            final_path = fallback;
+        }
+    }
+    if (!loaded) {
+        g_free(final_path);
+        return NULL;
+    }
+
+    DictEntry *entry = g_new0(DictEntry, 1);
+    entry->magic = 0xDEADC0DE;
+    entry->ref_count = 1;
+    entry->name = loaded->name && *loaded->name ? g_utf8_make_valid(loaded->name, -1)
+                                                : basename_noext(final_path);
+    entry->path = final_path;
+    entry->dict_id = settings_make_dictionary_id(final_path);
+    entry->format = dict_detect_format(final_path);
+    entry->dict = loaded;
+    if (loaded->icon_path) entry->icon_path = g_strdup(loaded->icon_path);
+    return entry;
+}
+
+DictEntry* dict_loader_scan_directory(const char *dirpath, DictLoaderFilter filter, void *user_data) {
+    char *roots[] = { (char *)dirpath };
+    GPtrArray *paths = dict_loader_collect_files(roots, 1, NULL, 0);
 
     DictEntry *head = NULL, *tail = NULL;
-    int loaded_count = 0;
-    for (GList *l = candidates; l && loaded_count < MAX_DICTS; l = l->next) {
+    guint loaded_count = 0;
+    for (guint i = 0; i < paths->len && loaded_count < MAX_DICTS; i++) {
+        const char *path = g_ptr_array_index(paths, i);
+        if (filter && !filter(path, user_data)) continue;
 
-        DictCandidate *c = l->data;
-        char *final_path = g_strdup(c->path);
-        DictFormat final_fmt = c->format;
-        DictMmap *loaded = dict_load_any(c->path, c->format, NULL, 0);
-        if (!loaded) {
-            char *fallback = dsl_fallback_variant(c->path);
-            if (fallback) {
-                final_fmt = dict_detect_format(fallback);
-                loaded = dict_load_any(fallback, final_fmt, NULL, 0);
-                if (loaded) {
-                    g_free(final_path);
-                    final_path = fallback;
-                } else {
-                    g_free(fallback);
-                }
-            }
-        }
-        if (loaded) {
-            DictEntry *entry = g_new0(DictEntry, 1);
-            entry->name = g_strdup(loaded->name && *loaded->name ? loaded->name : c->name);
-            entry->path = final_path;
-            entry->dict_id = settings_make_dictionary_id(entry->path);
-            entry->format = final_fmt;
-            entry->dict = loaded;
-            entry->ref_count = 1; entry->magic = 0xDEADC0DE;
-            if (loaded->icon_path) entry->icon_path = g_strdup(loaded->icon_path);
-            
-            if (!head) head = entry;
-            if (tail) tail->next = entry;
-            tail = entry;
-            loaded_count++;
-        } else {
-            g_free(final_path);
-        }
-
-        dict_candidate_free(c);
+        DictEntry *entry = load_collected_file(path, NULL, 0);
+        if (!entry) continue;
+        if (tail) tail->next = entry;
+        else head = entry;
+        tail = entry;
+        loaded_count++;
     }
-    g_list_free(candidates);
+    g_ptr_array_unref(paths);
     return head;
 }
 
-void dict_loader_scan_paths_streaming(char **paths, int n_paths, DictLoaderCallback callback, void *user_data, volatile gint *cancel_flag, gint expected_generation, GCancellable *cancellable) {
+void dict_loader_scan_paths_streaming(char **paths, int n_paths, DictLoaderCallback callback, void *user_data, volatile gint *cancel_flag, gint expected_generation) {
     if (!paths || n_paths <= 0 || !callback) return;
 
-    GList *candidates = NULL;
-    gboolean has_find = g_file_test("/usr/bin/find", G_FILE_TEST_EXISTS);
-    GHashTable *seen_dsl_families = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    GPtrArray *found = dict_loader_collect_files(paths, n_paths, cancel_flag, expected_generation);
 
-    for (int i = 0; i < n_paths; i++) {
-        if (cancel_flag && g_atomic_int_get(cancel_flag) != expected_generation) break;
-        if (cancellable && g_cancellable_is_cancelled(cancellable)) break;
+    /* Describes the file in events that have no loaded dictionary */
+    DictEntry info = {0};
+    info.magic = 0xDEADC0DE;
+    info.ref_count = 9999;
 
-        const char *path = paths[i];
-        if (!path || !*path) continue;
-
-        if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
-            if (has_find) {
-                discover_with_find(path, &candidates, cancel_flag, expected_generation, cancellable);
-            } else {
-                scan_recursive(path, &candidates, seen_dsl_families, cancel_flag, expected_generation, 0);
-            }
-        } else {
-            /* Direct file */
-            DictFormat fmt = dict_detect_format(path);
-            if (fmt != DICT_FORMAT_UNKNOWN) {
-                DictCandidate *c = g_new0(DictCandidate, 1);
-                c->path = g_strdup(path);
-                c->format = fmt;
-                
-                char *basename = g_path_get_basename(path);
-                c->name = g_strdup(basename);
-                g_free(basename);
-
-                candidates = g_list_prepend(candidates, c);
-            }
-        }
-    }
-    
-    g_hash_table_unref(seen_dsl_families);
-    
-    candidates = g_list_reverse(candidates);
-
-    /* Phase 1: Signal DISCOVERED to UI immediately */
-    int discovery_count = 0;
-    for (GList *l = candidates; l; l = l->next) {
-        if (cancel_flag && g_atomic_int_get(cancel_flag) != expected_generation) break;
-        DictCandidate *c = l->data;
-        DictEntry discovery_entry = {0}; discovery_entry.magic = 0xDEADC0DE; discovery_entry.ref_count = 9999;
-        discovery_entry.name = c->name;
-        discovery_entry.path = c->path;
-        discovery_entry.format = c->format;
-        callback(&discovery_entry, DICT_LOADER_EVENT_DISCOVERED, user_data);
-        fprintf(stderr, "[SCANNER] Discovered %s\n", c->path);
-        discovery_count++;
+    for (guint i = 0; i < found->len; i++) {
+        info.path = g_ptr_array_index(found, i);
+        info.format = dict_detect_format(info.path);
+        info.name = g_path_get_basename(info.path);
+        callback(&info, DICT_LOADER_EVENT_DISCOVERED, user_data);
+        g_free(info.name);
     }
 
-    /* Phase 2: Throttled loading and indexing */
-    int loaded_count = 0;
-    fprintf(stderr, "[SCANNER] Phase 2: Starting to load %d discovered files (Limit: %d)\n", discovery_count, MAX_DICTS);
-    for (GList *l = candidates; l && loaded_count < MAX_DICTS; l = l->next) {
-
+    guint loaded_count = 0;
+    for (guint i = 0; i < found->len; i++) {
         if (cancel_flag && g_atomic_int_get(cancel_flag) != expected_generation) break;
-        DictCandidate *c = l->data;
 
-        callback(NULL, DICT_LOADER_EVENT_STARTED, user_data);
+        info.path = g_ptr_array_index(found, i);
+        info.format = dict_detect_format(info.path);
+        info.name = g_path_get_basename(info.path);
+        callback(&info, DICT_LOADER_EVENT_STARTED, user_data);
 
-        fprintf(stderr, "[SCANNER] Loading %s...\n", c->path);
-        char *final_path = g_strdup(c->path);
-        DictFormat final_fmt = c->format;
-        DictMmap *loaded = dict_load_any(c->path, c->format, cancel_flag, expected_generation);
-        fprintf(stderr, "[SCANNER] Finished %s -> %s\n", c->path, loaded ? "SUCCESS" : "FAILED");
-        if (!loaded) {
-            char *fallback = dsl_fallback_variant(c->path);
-            if (fallback) {
-                final_fmt = dict_detect_format(fallback);
-                loaded = dict_load_any(fallback, final_fmt, cancel_flag, expected_generation);
-                if (loaded) {
-                    g_free(final_path);
-                    final_path = fallback;
-                } else {
-                    g_free(fallback);
-                }
-            }
-        }
-
-        if (loaded) {
-            DictEntry *entry = g_new0(DictEntry, 1);
-            entry->name = g_strdup(loaded->name && *loaded->name ? loaded->name : c->name);
-            entry->path = final_path;
-            entry->dict_id = settings_make_dictionary_id(entry->path);
-            entry->format = final_fmt;
-            entry->dict = loaded;
-            entry->ref_count = 1; entry->magic = 0xDEADC0DE;
-            if (loaded->icon_path) entry->icon_path = g_strdup(loaded->icon_path);
-
+        DictEntry *entry = loaded_count < MAX_DICTS
+            ? load_collected_file(info.path, cancel_flag, expected_generation)
+            : NULL;
+        if (entry) {
             callback(entry, DICT_LOADER_EVENT_FINISHED, user_data);
             loaded_count++;
         } else {
-            g_free(final_path);
-            callback(NULL, DICT_LOADER_EVENT_FAILED, user_data);
+            callback(&info, DICT_LOADER_EVENT_FAILED, user_data);
         }
-        
-        dict_candidate_free(c);
-        l->data = NULL; /* Mark as freed to avoid double-free below */
+        g_free(info.name);
     }
-
-    /* Free remaining unprocessed candidates (from early cancellation break) */
-    for (GList *l = candidates; l; l = l->next) {
-        if (l->data) dict_candidate_free(l->data);
-    }
-    g_list_free(candidates);
-
-    callback(NULL, DICT_LOADER_EVENT_FINISHED, user_data);
+    g_ptr_array_unref(found);
 }
 
 void dict_entry_ref(DictEntry *entry) {
     if (!entry) return;
     if (entry->magic != 0xDEADC0DE) {
-        fprintf(stderr, "[FATAL] dict_entry_ref: Invalid magic 0x%08X at %p\n", entry->magic, entry);
+        fprintf(stderr, "[FATAL] dict_entry_ref: Invalid magic 0x%08X at %p\n", entry->magic, (void *)entry);
         return;
     }
     g_atomic_int_inc(&entry->ref_count);
@@ -865,7 +706,7 @@ void dict_entry_ref(DictEntry *entry) {
 void dict_entry_unref(DictEntry *entry) {
     if (!entry) return;
     if (entry->magic != 0xDEADC0DE) {
-        fprintf(stderr, "[FATAL] dict_entry_unref: Invalid magic 0x%08X at %p\n", entry->magic, entry);
+        fprintf(stderr, "[FATAL] dict_entry_unref: Invalid magic 0x%08X at %p\n", entry->magic, (void *)entry);
         return;
     }
     if (g_atomic_int_dec_and_test(&entry->ref_count)) {

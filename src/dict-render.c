@@ -263,6 +263,11 @@ static char *adjust_color_value_for_theme(const char *value, gboolean dark_mode,
 
         if (open && close && close > open + 1) {
             char *inner = g_strndup(open + 1, close - open - 1);
+            if (strstr(inner, "% ") || strstr(inner, "%,") || strchr(inner, '(')) {
+                /* Percentages and calculations are left to WebKit */
+                g_free(inner);
+                return trimmed;
+            }
 
             /* normalize commas → spaces */
             for (char *p = inner; *p; p++) {
@@ -288,6 +293,7 @@ static char *adjust_color_value_for_theme(const char *value, gboolean dark_mode,
                     /* Only extract alpha if we haven't found a slash yet, or if it follows a slash */
                     if (strcmp(parts[i], "/") == 0) continue;
                     alpha = g_ascii_strtod(parts[i], NULL);
+                    if (strchr(parts[i], '%')) alpha /= 100.0;
                 }
             }
 
@@ -386,15 +392,95 @@ static char *adjust_color_value_for_theme(const char *value, gboolean dark_mode,
         }
     }
 
-    /* FINAL SAFETY: strip anything GTK can't parse */
-    if (strchr(trimmed, '/')) {
-        /* likely rgb(... / alpha) or invalid syntax → drop alpha */
-        char *safe = g_strdup("rgb(0, 0, 0)");
-        g_free(trimmed);
-        return safe;
+    return trimmed;
+}
+
+/* The end of the comment, string or single character at p */
+static const char *css_skip_token(const char *p, const char *end) {
+    if (p[0] == '/' && p + 1 < end && p[1] == '*') {
+        const char *close = g_strstr_len(p + 2, end - (p + 2), "*/");
+        return close ? close + 2 : end;
+    }
+    if (p[0] == '"' || p[0] == '\'') {
+        const char *q = p + 1;
+        while (q < end && *q != p[0] && *q != '\n') {
+            q += (*q == '\\' && q + 1 < end) ? 2 : 1;
+        }
+        return q < end ? q + 1 : end;
+    }
+    return p + 1;
+}
+
+/* The end of the parentheses that open at p */
+static const char *css_skip_parens(const char *p, const char *end) {
+    int depth = 0;
+    while (p < end) {
+        if (*p == '(') depth++;
+        if (*p == ')' && --depth == 0) return p + 1;
+        p = css_skip_token(p, end);
+    }
+    return end;
+}
+
+/* Adapts the colors in a value such as "1px solid #ccc" and keeps the rest */
+static char *rewrite_colors_in_value(const char *value, gboolean dark_mode, gboolean is_background) {
+    GString *out = g_string_new("");
+    const char *end = value + strlen(value);
+    const char *p = value;
+
+    while (p < end) {
+        const char *next = p;
+        gboolean is_color = FALSE;
+        if (*p == '#') {
+            next = p + 1;
+            while (g_ascii_isxdigit(*next)) next++;
+            is_color = TRUE;
+        } else if (g_ascii_isalnum(*p) || *p == '-' || *p == '_' || *p == '.') {
+            while (g_ascii_isalnum(*next) || *next == '-' || *next == '_' || *next == '.') next++;
+            if (*next != '(') {
+                is_color = g_ascii_isalpha(*p); /* other words stay as they are */
+            } else if (g_ascii_strncasecmp(p, "rgb", 3) == 0) {
+                next = css_skip_parens(next, end);
+                is_color = TRUE;
+            } else if (g_ascii_strncasecmp(p, "url(", 4) == 0) {
+                next = css_skip_parens(next, end);
+            }
+        } else {
+            next = css_skip_token(p, end);
+        }
+
+        char *token = g_strndup(p, next - p);
+        char *color = is_color ? adjust_color_value_for_theme(token, dark_mode, is_background) : NULL;
+        g_string_append(out, color ? color : token);
+        g_free(color);
+        g_free(token);
+        p = next;
     }
 
-    return trimmed;
+    return g_string_free(out, FALSE);
+}
+
+/* Splits at the semicolons between declarations, not at those in url(data:…;…) */
+static char **split_css_declarations(const char *style) {
+    GPtrArray *parts = g_ptr_array_new();
+    const char *end = style + strlen(style);
+    const char *p = style;
+    GString *part = g_string_new("");
+    while (p < end) {
+        const char *next = *p == '(' ? css_skip_parens(p, end) : css_skip_token(p, end);
+        if (*p == ';') {
+            g_ptr_array_add(parts, g_strndup(part->str, part->len));
+            g_string_truncate(part, 0);
+        } else if (*p == '/' && p[1] == '*') {
+            g_string_append_c(part, ' ');
+        } else {
+            g_string_append_len(part, p, next - p);
+        }
+        p = next;
+    }
+    g_ptr_array_add(parts, g_string_free(part, FALSE));
+    g_ptr_array_add(parts, NULL);
+    return (char **)g_ptr_array_free(parts, FALSE);
 }
 
 static char *rewrite_style_for_theme(const char *style, gboolean dark_mode) {
@@ -402,7 +488,7 @@ static char *rewrite_style_for_theme(const char *style, gboolean dark_mode) {
         return g_strdup("");
     }
 
-    char **parts = g_strsplit(style, ";", -1);
+    char **parts = split_css_declarations(style);
     GString *out = g_string_new("");
 
     for (int i = 0; parts[i]; i++) {
@@ -453,78 +539,15 @@ static char *rewrite_style_for_theme(const char *style, gboolean dark_mode) {
                 g_ascii_strcasecmp(prop, "border-color") == 0 ||
                 g_str_has_prefix(prop, "background-");
             themed_val = adjust_color_value_for_theme(val, dark_mode, is_background);
-        } else if (g_ascii_strcasecmp(prop, "background") == 0 &&
-                   !strstr(val, "url(") && !strstr(val, "gradient(")) {
-            /* GTK doesn't support shorthand properly → force background-color */
-            char *tmp = adjust_color_value_for_theme(val, dark_mode, TRUE);
-            g_free(prop);
-            prop = g_strdup("background-color");
-            themed_val = tmp;
-        } else if (g_str_has_prefix(prop, "border")) {
-            /* Extract only color part for GTK compatibility */
-            char *color = NULL;
-            char **tokens = g_strsplit(val, " ", -1);
-            for (int j = 0; tokens[j]; j++) {
-                if (strchr(tokens[j], '#') ||
-                    g_str_has_prefix(tokens[j], "rgb") ||
-                    g_ascii_isalpha(tokens[j][0])) {
-                    color = g_strdup(tokens[j]);
-                    break;
-                }
-            }
-
-            if (color) {
-                char *tmp = adjust_color_value_for_theme(color, dark_mode, TRUE);
-                char *new_prop;
-
-                if (g_str_has_prefix(prop, "border-bottom"))
-                    new_prop = g_strdup("border-bottom-color");
-                else if (g_str_has_prefix(prop, "border-top"))
-                    new_prop = g_strdup("border-top-color");
-                else if (g_str_has_prefix(prop, "border-left"))
-                    new_prop = g_strdup("border-left-color");
-                else if (g_str_has_prefix(prop, "border-right"))
-                    new_prop = g_strdup("border-right-color");
-                else
-                    new_prop = g_strdup("border-color");
-
-                g_free(prop);
-                prop = new_prop;
-                themed_val = tmp;
-                g_free(color);
-            } else {
-                themed_val = g_strdup(val);
-            }
-            g_strfreev(tokens);
+        } else if (g_ascii_strcasecmp(prop, "background") == 0 ||
+                   g_str_has_prefix(prop, "border")) {
+            themed_val = rewrite_colors_in_value(val, dark_mode, TRUE);
         } else {
             themed_val = g_strdup(val);
         }
 
         if (out->len) g_string_append(out, "; ");
         g_strstrip(themed_val);
-
-        /* HARD GTK SANITIZATION (final guarantee) */
-        if (themed_val) {
-            /* Fix space-separated rgb → comma form */
-            long r, g, b;
-            double a;
-
-            if (sscanf(themed_val, "rgb(%ld %ld %ld / %lf)", &r, &g, &b, &a) == 4) {
-                char *fixed = g_strdup_printf("rgba(%ld, %ld, %ld, %.3f)", r, g, b, a);
-                g_free(themed_val);
-                themed_val = fixed;
-            } else if (sscanf(themed_val, "rgb(%ld %ld %ld)", &r, &g, &b) == 3) {
-                char *fixed = g_strdup_printf("rgb(%ld, %ld, %ld)", r, g, b);
-                g_free(themed_val);
-                themed_val = fixed;
-            }
-
-            /* If STILL contains slash → GTK can't parse → drop safely */
-            if (strchr(themed_val, '/')) {
-                g_free(themed_val);
-                themed_val = g_strdup("rgb(0, 0, 0)");
-            }
-        }
 
         if (has_important) {
             char *with_important = g_strdup_printf("%s !important", themed_val);
@@ -553,141 +576,111 @@ static unsigned long get_djb2_hash(const char *str) {
     return hash;
 }
 
+/* Appends one selector so that it only matches inside of the scope */
+static void append_scoped_selector(GString *out, const char *selector, const char *scope_class) {
+    static const char *const roots[] = { "html", "body", ":root" };
+    gboolean found = TRUE;
+    g_string_append_printf(out, ".%s", scope_class);
+    const char *rest = selector;
+    gboolean had_root = FALSE;
+
+    /* The wrapper takes the place of the page: "html body.x p" is ".scope.x p" */
+    while (found) {
+        found = FALSE;
+        const char *s = rest;
+        while (had_root && (g_ascii_isspace(*s) || *s == '>')) s++;
+        for (guint i = 0; i < G_N_ELEMENTS(roots) && !found; i++) {
+            size_t len = strlen(roots[i]);
+            if (g_ascii_strncasecmp(s, roots[i], len) == 0 &&
+                !g_ascii_isalnum(s[len]) && s[len] != '-' && s[len] != '_') {
+                rest = s + len;
+                had_root = found = TRUE;
+            }
+        }
+    }
+    if (!had_root) g_string_append_c(out, ' ');
+    g_string_append(out, rest);
+}
+
+static void append_scoped_rules(GString *out, const char *p, const char *end, const char *scope_class) {
+    static const char *const groups[] = { "@media", "@supports", "@layer", "@container" };
+
+    while (p < end) {
+        if (g_ascii_isspace(*p) || *p == ';') {
+            g_string_append_c(out, *p++);
+            continue;
+        }
+        if (*p == '/' && p + 1 < end && p[1] == '*') {
+            const char *next = css_skip_token(p, end);
+            g_string_append_len(out, p, next - p);
+            p = next;
+            continue;
+        }
+        if (*p == '}') { p++; continue; }
+        if (g_str_has_prefix(p, "<!--")) { p += 4; continue; }
+        if (g_str_has_prefix(p, "-->")) { p += 3; continue; }
+
+        const char *open = p;
+        while (open < end && *open != '{' && *open != ';' && *open != '}') {
+            open = css_skip_token(open, end);
+        }
+        if (open >= end || *open != '{') {
+            if (open < end && *open == ';') { /* @import, @charset */
+                open++;
+                g_string_append_len(out, p, open - p);
+            }
+            p = open;
+            continue;
+        }
+
+        const char *close = open + 1;
+        int depth = 1;
+        while (close < end) {
+            if (*close == '{') depth++;
+            if (*close == '}' && --depth == 0) break;
+            close = css_skip_token(close, end);
+        }
+
+        char *prelude = g_strstrip(g_strndup(p, open - p));
+        if (*prelude == '@') {
+            g_string_append(out, prelude);
+        } else {
+            const char *s = prelude, *prelude_end = prelude + strlen(prelude);
+            while (s < prelude_end) {
+                const char *e = s;
+                while (e < prelude_end && *e != ',') {
+                    e = *e == '(' ? css_skip_parens(e, prelude_end) : css_skip_token(e, prelude_end);
+                }
+                char *selector = g_strstrip(g_strndup(s, e - s));
+                if (s != prelude) g_string_append(out, ", ");
+                append_scoped_selector(out, selector, scope_class);
+                g_free(selector);
+                s = e < prelude_end ? e + 1 : e;
+            }
+        }
+        g_string_append_c(out, '{');
+
+        gboolean is_group = FALSE;
+        for (guint i = 0; i < G_N_ELEMENTS(groups); i++) {
+            if (g_ascii_strncasecmp(prelude, groups[i], strlen(groups[i])) == 0) is_group = TRUE;
+        }
+        if (is_group) {
+            append_scoped_rules(out, open + 1, close, scope_class);
+        } else {
+            g_string_append_len(out, open + 1, close - (open + 1));
+        }
+        g_string_append_c(out, '}');
+        g_free(prelude);
+        p = close < end ? close + 1 : end;
+    }
+}
+
 static char* scope_css_selectors(const char *css, const char *scope_class) {
     if (!css || !scope_class || *scope_class == '\0') {
         return g_strdup(css ? css : "");
     }
     GString *out = g_string_new("");
-    const char *p = css;
-    
-    int brace_depth = 0;
-    gboolean in_comment = FALSE;
-    gboolean in_at_rule = FALSE;
-    GString *selector_buf = g_string_new("");
-    
-    while (*p) {
-        if (in_comment) {
-            if (p[0] == '*' && p[1] == '/') {
-                g_string_append_len(out, p, 2);
-                p += 2;
-                in_comment = FALSE;
-            } else {
-                g_string_append_c(out, *p);
-                p++;
-            }
-            continue;
-        }
-        
-        if (p[0] == '/' && p[1] == '*') {
-            if (selector_buf->len > 0) {
-                g_string_append(out, selector_buf->str);
-                g_string_truncate(selector_buf, 0);
-            }
-            g_string_append_len(out, p, 2);
-            p += 2;
-            in_comment = TRUE;
-            continue;
-        }
-        
-        char c = *p;
-        if (c == '{') {
-            brace_depth++;
-            if (brace_depth == 1 && selector_buf->len > 0) {
-                char *sel_str = selector_buf->str;
-                char *trimmed_sel = g_strstrip(g_strdup(sel_str));
-                gboolean is_at = g_str_has_prefix(trimmed_sel, "@");
-                g_free(trimmed_sel);
-                
-                if (is_at) {
-                    in_at_rule = TRUE;
-                    g_string_append(out, sel_str);
-                } else {
-                    char **parts = g_strsplit(sel_str, ",", -1);
-                    for (int i = 0; parts[i] != NULL; i++) {
-                        char *part = parts[i];
-                        char *trimmed = g_strstrip(g_strdup(part));
-                        if (i > 0) g_string_append(out, ", ");
-                        if (*trimmed != '\0') {
-                            if (g_str_has_prefix(trimmed, "html") || g_str_has_prefix(trimmed, "body")) {
-                                g_string_append_printf(out, ".%s", scope_class);
-                                if (strlen(trimmed) > 4) {
-                                    g_string_append(out, trimmed + 4);
-                                }
-                            } else if (g_str_has_prefix(trimmed, ":root")) {
-                                g_string_append_printf(out, ".%s", scope_class);
-                                if (strlen(trimmed) > 5) {
-                                    g_string_append(out, trimmed + 5);
-                                }
-                            } else {
-                                g_string_append_printf(out, ".%s %s", scope_class, trimmed);
-                            }
-                        } else {
-                            g_string_append(out, part);
-                        }
-                        g_free(trimmed);
-                    }
-                    g_strfreev(parts);
-                }
-                g_string_truncate(selector_buf, 0);
-            } else if (brace_depth > 1 && selector_buf->len > 0) {
-                char *sel_str = selector_buf->str;
-                char **parts = g_strsplit(sel_str, ",", -1);
-                for (int i = 0; parts[i] != NULL; i++) {
-                    char *part = parts[i];
-                    char *trimmed = g_strstrip(g_strdup(part));
-                    if (i > 0) g_string_append(out, ", ");
-                    if (*trimmed != '\0') {
-                        if (g_str_has_prefix(trimmed, "html") || g_str_has_prefix(trimmed, "body")) {
-                            g_string_append_printf(out, ".%s", scope_class);
-                            if (strlen(trimmed) > 4) {
-                                g_string_append(out, trimmed + 4);
-                            }
-                        } else if (g_str_has_prefix(trimmed, ":root")) {
-                            g_string_append_printf(out, ".%s", scope_class);
-                            if (strlen(trimmed) > 5) {
-                                g_string_append(out, trimmed + 5);
-                            }
-                        } else {
-                            g_string_append_printf(out, ".%s %s", scope_class, trimmed);
-                        }
-                    } else {
-                        g_string_append(out, part);
-                    }
-                    g_free(trimmed);
-                }
-                g_strfreev(parts);
-                g_string_truncate(selector_buf, 0);
-            }
-            g_string_append_c(out, '{');
-            p++;
-        } else if (c == '}') {
-            brace_depth--;
-            if (brace_depth == 0) {
-                in_at_rule = FALSE;
-            }
-            g_string_append_c(out, '}');
-            p++;
-        } else {
-            gboolean nested_is_at = FALSE;
-            if (selector_buf->len > 0) {
-                char *ts = g_strstrip(g_strdup(selector_buf->str));
-                nested_is_at = g_str_has_prefix(ts, "@");
-                g_free(ts);
-            }
-            if (brace_depth == 0 || (brace_depth == 1 && in_at_rule && !nested_is_at)) {
-                g_string_append_c(selector_buf, c);
-            } else {
-                g_string_append_c(out, c);
-            }
-            p++;
-        }
-    }
-    
-    if (selector_buf->len > 0) {
-        g_string_append(out, selector_buf->str);
-    }
-    
-    g_string_free(selector_buf, TRUE);
+    append_scoped_rules(out, css, css + strlen(css), scope_class);
     return g_string_free(out, FALSE);
 }
 
@@ -744,16 +737,16 @@ static char *rewrite_stylesheet_for_theme(const char *css, gboolean dark_mode) {
 static void buf_append_escaped_html(StrBuf *b, const char *s, size_t n) {
     for (size_t i = 0; i < n; ) {
         if (s[i] == '<') {
-            if (i + 4 <= n && (strncmp(s + i, "<sup>", 5) == 0 || strncmp(s + i, "<sub>", 5) == 0)) {
+            if (i + 5 <= n && (strncmp(s + i, "<sup>", 5) == 0 || strncmp(s + i, "<sub>", 5) == 0)) {
                 buf_append_str(b, strncmp(s + i, "<sup>", 5) == 0 ? "<sup>" : "<sub>");
                 i += 5; continue;
-            } else if (i + 5 <= n && (strncmp(s + i, "</sup>", 6) == 0 || strncmp(s + i, "</sub>", 6) == 0)) {
+            } else if (i + 6 <= n && (strncmp(s + i, "</sup>", 6) == 0 || strncmp(s + i, "</sub>", 6) == 0)) {
                 buf_append_str(b, strncmp(s + i, "</sup>", 6) == 0 ? "</sup>" : "</sub>");
                 i += 6; continue;
-            } else if (i + 2 <= n && (strncmp(s + i, "<i>", 3) == 0 || strncmp(s + i, "<b>", 3) == 0)) {
+            } else if (i + 3 <= n && (strncmp(s + i, "<i>", 3) == 0 || strncmp(s + i, "<b>", 3) == 0)) {
                 buf_append_str(b, strncmp(s + i, "<i>", 3) == 0 ? "<i>" : "<b>");
                 i += 3; continue;
-            } else if (i + 3 <= n && (strncmp(s + i, "</i>", 4) == 0 || strncmp(s + i, "</b>", 4) == 0)) {
+            } else if (i + 4 <= n && (strncmp(s + i, "</i>", 4) == 0 || strncmp(s + i, "</b>", 4) == 0)) {
                 buf_append_str(b, strncmp(s + i, "</i>", 4) == 0 ? "</i>" : "</b>");
                 i += 4; continue;
             }
@@ -1332,6 +1325,15 @@ static char *build_local_resource_uri(const char *resource_dir, const char *sour
     if (!uri) {
         uri = g_strdup_printf("file://%s", path);
     }
+    if (strpbrk(uri, "'()")) {
+        /* Allowed in a URI, but they would end an attribute or a CSS url() */
+        GString *quoted = g_string_new(uri);
+        g_string_replace(quoted, "'", "%27", 0);
+        g_string_replace(quoted, "(", "%28", 0);
+        g_string_replace(quoted, ")", "%29", 0);
+        g_free(uri);
+        uri = g_string_free(quoted, FALSE);
+    }
 
     if (suffix && *suffix) {
         char *with_suffix = g_strconcat(uri, suffix, NULL);
@@ -1446,13 +1448,6 @@ static char *replace_attribute_value(const char *tag,
                                      const char *attr_name,
                                      const char *new_value,
                                      char quote_char) {
-    char *attr_pattern;
-    if (quote_char) {
-        attr_pattern = g_strdup_printf("%s=%c", attr_name, quote_char);
-    } else {
-        attr_pattern = g_strdup_printf("%s=", attr_name);
-    }
-
     const char *p = tag;
     const char *attr_pos = NULL;
     size_t alen = strlen(attr_name);
@@ -1475,7 +1470,6 @@ static char *replace_attribute_value(const char *tag,
         }
         p++;
     }
-    g_free(attr_pattern);
 
     if (!attr_pos) {
         return g_strdup(tag);
@@ -1487,7 +1481,8 @@ static char *replace_attribute_value(const char *tag,
         value_end = strchr(value_start, quote_char);
     } else {
         value_end = value_start;
-        while (*value_end && !g_ascii_isspace(*value_end) && *value_end != '>' && *value_end != '/') {
+        while (*value_end && !g_ascii_isspace(*value_end) && *value_end != '>' &&
+                   !(*value_end == '/' && value_end[1] == '>')) {
             value_end++;
         }
     }
@@ -1498,7 +1493,9 @@ static char *replace_attribute_value(const char *tag,
 
     GString *result = g_string_sized_new(strlen(tag) + strlen(new_value) + 16);
     g_string_append_len(result, tag, value_start - tag);
+    if (!quote_char) g_string_append_c(result, '"');
     g_string_append(result, new_value);
+    if (!quote_char) g_string_append_c(result, '"');
     g_string_append(result, value_end);
     return g_string_free(result, FALSE);
 }
@@ -1628,6 +1625,29 @@ static char *inline_local_stylesheet_if_possible(const char *tag, const char *re
     return result ? result : g_strdup(tag);
 }
 
+/* The dict:// link for the target of an article link, as written in the HTML.
+ * It can be percent-encoded already, and name a section after the word. */
+static char *lookup_link_for(const char *target) {
+    char *text = text_unescape_entities(target);
+    char *section = *text ? strchr(text + 1, '#') : NULL;
+    if (*text == '#') section = text;
+    if (section && (!section[1] || g_ascii_isspace(section[1]))) section = NULL; /* "C#" */
+    if (section) *section++ = '\0';
+
+    char *decoded = g_uri_unescape_string(text, NULL);
+    if (decoded && !g_utf8_validate(decoded, -1, NULL)) g_clear_pointer(&decoded, g_free);
+    char *word = g_uri_escape_string(decoded ? decoded : text, NULL, FALSE);
+    char *anchor = section ? g_uri_escape_string(section, "%", FALSE) : NULL;
+    char *link = !anchor ? g_strdup_printf("dict://%s", word)
+               : *word   ? g_strdup_printf("dict://%s#%s", word, anchor)
+                         : g_strdup_printf("#%s", anchor);
+    g_free(anchor);
+    g_free(word);
+    g_free(decoded);
+    g_free(text);
+    return link;
+}
+
 static char* process_html_tag_attribute(const char *tag, const char *attr_name, const char *resource_dir, const char *source_dir, gboolean dark_mode) {
     const char quotes[] = { '"', '\'', '\0' };
     size_t alen = strlen(attr_name);
@@ -1664,7 +1684,8 @@ static char* process_html_tag_attribute(const char *tag, const char *attr_name, 
             value_end = strchr(value_start, quote);
         } else {
             value_end = value_start;
-            while (*value_end && !g_ascii_isspace(*value_end) && *value_end != '>' && *value_end != '/') {
+            while (*value_end && !g_ascii_isspace(*value_end) && *value_end != '>' &&
+                   !(*value_end == '/' && value_end[1] == '>')) {
                 value_end++;
             }
         }
@@ -1683,10 +1704,7 @@ static char* process_html_tag_attribute(const char *tag, const char *attr_name, 
         } else if (strcmp(attr_name, "bgcolor") == 0) {
             new_value = adjust_color_value_for_theme(value, dark_mode, TRUE);
         } else if (g_str_has_prefix(value, "entry://") || g_str_has_prefix(value, "bword://")) {
-            const char *target = strstr(value, "://") + 3;
-            char *escaped = g_uri_escape_string(target, NULL, FALSE);
-            new_value = g_strdup_printf("dict://%s", escaped);
-            g_free(escaped);
+            new_value = lookup_link_for(strstr(value, "://") + 3);
         } else if (g_str_has_prefix(value, "sound://")) {
             if (resource_dir || source_dir) {
                 new_value = build_sound_uri(resource_dir, source_dir, value + 8);
@@ -1700,7 +1718,9 @@ static char* process_html_tag_attribute(const char *tag, const char *attr_name, 
             /* href="###" and similar pure-hash onclick hooks: use javascript:void(0)
                so the link never accumulates :visited state and buttons stay themed */
             new_value = g_strdup("javascript:void(0)");
-        } else if (strstr(value, "://") || value[0] == '#' || g_str_has_prefix(value, "data:")) {
+        } else if (strstr(value, "://") || value[0] == '#' || g_str_has_prefix(value, "data:") ||
+                   g_ascii_strncasecmp(value, "javascript:", 11) == 0 ||
+                   g_ascii_strncasecmp(value, "mailto:", 7) == 0) {
             new_value = g_strdup(value);
         } else if (strcmp(attr_name, "href") == 0 && 
                    !g_str_has_suffix(value, ".css") && 
@@ -1711,9 +1731,7 @@ static char* process_html_tag_attribute(const char *tag, const char *attr_name, 
                    !g_str_has_suffix(value, ".png") &&
                    !g_str_has_suffix(value, ".gif")) {
             /* Treat relative links in <a> tags as internal dictionary lookups */
-            char *escaped = g_uri_escape_string(value, NULL, FALSE);
-            new_value = g_strdup_printf("dict://%s", escaped);
-            g_free(escaped);
+            new_value = lookup_link_for(value);
         } else {
             if (resource_dir || source_dir) {
                 new_value = build_local_resource_uri(resource_dir, source_dir, value);
@@ -1828,8 +1846,11 @@ static char *substitute_mdx_stylesheet(const char *text, size_t length, const ch
     GPtrArray *filtered = g_ptr_array_new();
 
     if (stylesheet_blob && *stylesheet_blob) {
-        lines = g_strsplit_set(stylesheet_blob, "\r\n", -1);
+        /* Empty lines count, so "\r\n" must not be taken for two line ends */
+        lines = g_strsplit(stylesheet_blob, strchr(stylesheet_blob, '\n') ? "\n" : "\r", -1);
         for (int i = 0; lines[i]; i++) {
+            size_t line_len = strlen(lines[i]);
+            if (line_len > 0 && lines[i][line_len - 1] == '\r') lines[i][line_len - 1] = '\0';
             g_ptr_array_add(filtered, lines[i]);
         }
         for (guint i = 0; i + 2 < filtered->len; i += 3) {
@@ -1995,8 +2016,10 @@ static char *finalize_placeholder_dict_links(char *html) {
         g_strstrip(target);
 
         if (*target) {
-            char *escaped = g_uri_escape_string(target, NULL, FALSE);
-            g_string_append_printf(out, "<a class='dict-link' href='dict://%s'>", escaped);
+            gboolean is_web = g_str_has_prefix(target, "http://") || g_str_has_prefix(target, "https://");
+            char *escaped = is_web ? g_uri_escape_string(target, ":/?#[]@!$&()*+,;=%", FALSE)
+                                   : g_uri_escape_string(target, NULL, FALSE);
+            g_string_append_printf(out, "<a class='dict-link' href='%s%s'>", is_web ? "" : "dict://", escaped);
             g_string_append(out, inner_html);
             g_string_append(out, "</a>");
             g_free(escaped);
@@ -2812,7 +2835,6 @@ char* dsl_render_body_only(const char *dsl_text,
         }
 
         if (treat_as_html || format == DICT_FORMAT_XDXF) {
-            g_print("[DEBUG] Entering treat_as_html block. length = %zu\n", length);
             /* Comprehensive HTML attribute rewriting for MDX */
             size_t head = 0;
             while (head < length) {
@@ -3089,7 +3111,7 @@ loop_cleanup:
                 i += 4;
                 continue;
             }
-            if (i + 6 < length &&
+            if (i + 5 < length &&
                 dsl_text[i] == '[' && dsl_text[i + 1] == '/' &&
                 dsl_text[i + 2] == 'i' && dsl_text[i + 3] == 'm' &&
                 dsl_text[i + 4] == 'g' && dsl_text[i + 5] == ']') {
@@ -3214,10 +3236,14 @@ loop_cleanup:
                  }
                  
                  // Links handling [ref]...[/ref]
-                 else if (tag_len == 3 && strncmp(tag, "ref", 3) == 0) {
+                 else if ((tag_len == 3 && (strncmp(tag, "ref", 3) == 0 || strncmp(tag, "url", 3) == 0)) ||
+                          (tag_len > 4 && strncmp(tag, "ref ", 4) == 0)) {
                      if (!in_media) buf_append_str(&b, "<a class='dict-link' href='#'>");
                  }
-                 else if (tag_len == 4 && strncmp(tag, "/ref", 4) == 0) {
+                 else if (tag_len == 2 && strncmp(tag, "br", 2) == 0) {
+                     if (!in_media) buf_append_str(&b, "<br>");
+                 }
+                 else if (tag_len == 4 && (strncmp(tag, "/ref", 4) == 0 || strncmp(tag, "/url", 4) == 0)) {
                      if (!in_media) buf_append_str(&b, "</a>");
                  }
                  
@@ -3371,6 +3397,10 @@ loop_cleanup:
         i++;
     }
     
+    /* A tag left open would also apply to the dictionaries that follow */
+    while (num_active_tags > 0) {
+        buf_append_str(&b, active_tags[--num_active_tags].end_html);
+    }
     if (m_open) buf_append_str(&b, "</div>");
     g_string_free(media_buf, TRUE);
     

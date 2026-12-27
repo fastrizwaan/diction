@@ -110,6 +110,8 @@ char *text_unescape_entities(const char *text) {
             g_string_append_c(out, '"');
         } else if (g_str_has_prefix(p, "&apos;")) {
             g_string_append_c(out, '\'');
+        } else if (g_str_has_prefix(p, "&nbsp;")) {
+            g_string_append(out, "\xC2\xA0");
         } else if (entity_len >= 4 && p[1] == '#') {
             guint32 codepoint = 0;
             gboolean ok = FALSE;
@@ -142,7 +144,9 @@ char *text_unescape_entities(const char *text) {
                 g_string_append_len(out, p, entity_len);
             }
         } else {
-            g_string_append_len(out, p, entity_len);
+            /* A plain "&": the next entity may start before this semicolon */
+            g_string_append_c(out, *p++);
+            continue;
         }
 
         p = semi + 1;

@@ -16,7 +16,7 @@ static gboolean ends_with_ci(const char *text, const char *suffix);
 static void settings_ensure_default_wikis(AppSettings *settings);
 
 
-static char *settings_fallback_dictionary_name(const char *path) {
+char *settings_fallback_dictionary_name(const char *path) {
     char *basename = g_path_get_basename(path ? path : "");
     if (!basename) {
         return g_strdup(path ? path : "");
@@ -177,28 +177,15 @@ static char *settings_strip_extensions(const char *path) {
     char *p = g_strdup(path);
     size_t len = strlen(p);
     
-    /* Strip compressed/double extensions first */
-    if (len > 7 && g_ascii_strcasecmp(p + len - 7, ".dsl.dz") == 0) {
-        p[len - 7] = '\0';
-    } else if (len > 8 && g_ascii_strcasecmp(p + len - 8, ".dict.dz") == 0) {
-        p[len - 8] = '\0';
-    } else if (len > 8 && g_ascii_strcasecmp(p + len - 8, ".xdxf.dz") == 0) {
-        p[len - 8] = '\0';
-    } else if (len > 8 && g_ascii_strcasecmp(p + len - 8, ".idx.gz") == 0) {
-        p[len - 8] = '\0';
-    }
-    
-    /* Strip single extensions */
-    len = strlen(p);
-    if (len > 4) {
-        if (g_ascii_strcasecmp(p + len - 4, ".dsl") == 0 ||
-            g_ascii_strcasecmp(p + len - 4, ".mdx") == 0 ||
-            g_ascii_strcasecmp(p + len - 4, ".ifo") == 0 ||
-            g_ascii_strcasecmp(p + len - 4, ".idx") == 0 ||
-            g_ascii_strcasecmp(p + len - 4, ".bgl") == 0 ||
-            g_ascii_strcasecmp(p + len - 4, ".xdxf") == 0 ||
-            g_ascii_strcasecmp(p + len - 4, ".slob") == 0) {
-            p[len - 4] = '\0';
+    static const char *const extensions[] = {
+        ".dsl.dz", ".dict.dz", ".xdxf.dz", ".idx.gz",
+        ".dsl", ".mdx", ".ifo", ".idx", ".bgl", ".xdxf", ".slob", ".index", ".dict"
+    };
+    for (gsize i = 0; i < G_N_ELEMENTS(extensions); i++) {
+        size_t ext_len = strlen(extensions[i]);
+        if (len > ext_len && g_ascii_strcasecmp(p + len - ext_len, extensions[i]) == 0) {
+            p[len - ext_len] = '\0';
+            break;
         }
     }
     return p;
@@ -233,7 +220,7 @@ static gboolean settings_paths_can_share_dictionary_identity(const char *path1, 
     return FALSE;
 }
 
-static gboolean settings_paths_are_equivalent(const char *path1, const char *path2) {
+gboolean settings_paths_are_equivalent(const char *path1, const char *path2) {
     if (!path1 || !path2) return FALSE;
     if (strcmp(path1, path2) == 0) return TRUE;
     
@@ -318,7 +305,16 @@ gboolean path_is_inside_dir(const char *path, const char *dir_path) {
 }
 
 static gboolean remove_path_recursive(const char *path) {
-    if (!path || !g_file_test(path, G_FILE_TEST_EXISTS)) {
+    if (!path) {
+        return TRUE;
+    }
+
+    /* Remove a link itself, never the files it points to */
+    if (g_file_test(path, G_FILE_TEST_IS_SYMLINK)) {
+        return g_unlink(path) == 0;
+    }
+
+    if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
         return TRUE;
     }
 
@@ -486,6 +482,25 @@ static void remove_dictionary_payload_for_path(const char *path) {
             remove_path_recursive(candidate);
             g_free(candidate);
             g_free(without_dz);
+        }
+    } else if (fmt == DICT_FORMAT_DICTD) {
+        char *base = strip_suffix_dup(path, ".index");
+        const char *suffixes[] = { ".dict", ".dict.dz" };
+        for (guint i = 0; i < G_N_ELEMENTS(suffixes); i++) {
+            char *candidate = g_strconcat(base, suffixes[i], NULL);
+            remove_path_recursive(candidate);
+            g_free(candidate);
+        }
+        g_free(base);
+    } else if (fmt == DICT_FORMAT_ZIM && ends_with_ci(path, ".zimaa")) {
+        for (int part = 1; part < 26 * 26; part++) {
+            char *stem = g_strndup(path, strlen(path) - 2);
+            char *candidate = g_strdup_printf("%s%c%c", stem, 'a' + part / 26, 'a' + part % 26);
+            gboolean exists = g_file_test(candidate, G_FILE_TEST_EXISTS);
+            if (exists) remove_path_recursive(candidate);
+            g_free(candidate);
+            g_free(stem);
+            if (!exists) break;
         }
     } else if (fmt == DICT_FORMAT_BGL) {
         char *base = strip_suffix_dup(path, ".bgl");
@@ -666,7 +681,7 @@ static GPtrArray *settings_collect_mdx_companion_paths(const char *mdx_path) {
         for (guint i = 0; i < numbered->len; i++) {
             g_ptr_array_add(paths, g_ptr_array_index(numbered, i));
         }
-        g_ptr_array_free(numbered, FALSE);
+        g_free(g_ptr_array_free(numbered, FALSE));
     }
 
     g_free(stem);
@@ -766,12 +781,33 @@ static void dict_config_free(DictConfig *cfg) {
 // Group helpers
 static DictGroup* dict_group_new(const char *name) {
     DictGroup *grp = g_new0(DictGroup, 1);
-    grp->id = g_compute_checksum_for_string(G_CHECKSUM_SHA1, name, -1);
-    grp->id = g_strndup(grp->id, 8);
+    char *checksum = g_compute_checksum_for_string(G_CHECKSUM_SHA1, name, -1);
+    grp->id = g_strndup(checksum, 8);
+    g_free(checksum);
     grp->name = g_strdup(name);
     grp->source = g_strdup("user");
     grp->members = g_ptr_array_new_with_free_func(g_free);
     return grp;
+}
+
+/* A guessed group may have the same name as one the user made, so the id has to
+ * tell them apart. */
+static void dict_group_set_source(DictGroup *grp, const char *source) {
+    g_free(grp->source);
+    grp->source = g_strdup(source);
+    if (g_strcmp0(source, "guessed") == 0 && !g_str_has_prefix(grp->id, "guessed-")) {
+        char *id = g_strconcat("guessed-", grp->id, NULL);
+        g_free(grp->id);
+        grp->id = id;
+    }
+}
+
+static void dict_group_add_member(DictGroup *grp, const char *dict_id) {
+    if (!dict_id) return;
+    for (guint i = 0; i < grp->members->len; i++) {
+        if (g_strcmp0(g_ptr_array_index(grp->members, i), dict_id) == 0) return;
+    }
+    g_ptr_array_add(grp->members, g_strdup(dict_id));
 }
 
 static void dict_group_free(DictGroup *grp) {
@@ -967,6 +1003,20 @@ void settings_upsert_dictionary(AppSettings *settings, const char *name, const c
     g_free(preferred_path);
 }
 
+/* TRUE when the watched folder of a dictionary is gone as a whole, as with a
+ * drive that is not mounted. Its dictionaries are kept for when it returns. */
+static gboolean settings_dictionary_root_is_missing(AppSettings *settings, const char *path) {
+    for (guint i = 0; path && i < settings->dictionary_dirs->len; i++) {
+        const char *dir_path = g_ptr_array_index(settings->dictionary_dirs, i);
+        char *canonical_dir = settings_canonicalize_path(dir_path);
+        gboolean missing = canonical_dir && path_is_inside_dir(path, canonical_dir) &&
+                           !g_file_test(canonical_dir, G_FILE_TEST_IS_DIR);
+        g_free(canonical_dir);
+        if (missing) return TRUE;
+    }
+    return FALSE;
+}
+
 void settings_prune_directory_dictionaries(AppSettings *settings, GHashTable *loaded_paths) {
     if (!settings || !loaded_paths) return;
     
@@ -981,6 +1031,9 @@ void settings_prune_directory_dictionaries(AppSettings *settings, GHashTable *lo
             continue;
         }
         if (cfg->path && g_file_test(cfg->path, G_FILE_TEST_EXISTS)) {
+            continue;
+        }
+        if (settings_dictionary_root_is_missing(settings, cfg->path)) {
             continue;
         }
 
@@ -1002,6 +1055,16 @@ static const char *json_string_member_or_null(JsonObject *obj, const char *name)
         return NULL;
     }
     return json_node_get_string(node);
+}
+
+/* The defaults are saved over an unreadable settings file on exit, so keep a
+ * copy the user can repair. */
+static void settings_keep_broken_file(const char *path) {
+    char *backup = g_strconcat(path, ".broken", NULL);
+    if (g_rename(path, backup) == 0) {
+        g_warning("Moved the unreadable settings file to %s", backup);
+    }
+    g_free(backup);
 }
 
 AppSettings* settings_load(void) {
@@ -1032,6 +1095,7 @@ AppSettings* settings_load(void) {
     char *path = get_settings_file_path();
     if (!g_file_test(path, G_FILE_TEST_EXISTS)) {
         g_free(path);
+        settings_ensure_default_wikis(settings);
         return settings;
     }
 
@@ -1057,14 +1121,16 @@ AppSettings* settings_load(void) {
         g_error_free(error);
         g_free(valid_json);
         g_object_unref(parser);
+        settings_keep_broken_file(path);
         g_free(path);
         return settings;
     }
     g_free(valid_json);
 
     JsonNode *root = json_parser_get_root(parser);
-    if (!JSON_NODE_HOLDS_OBJECT(root)) {
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
         g_object_unref(parser);
+        settings_keep_broken_file(path);
         g_free(path);
         return settings;
     }
@@ -1150,7 +1216,9 @@ AppSettings* settings_load(void) {
     if (dirs) {
         for (guint i = 0; i < json_array_get_length(dirs); i++) {
             const char *dir = json_array_get_string_element(dirs, i);
-            g_ptr_array_add(settings->dictionary_dirs, g_strdup(dir));
+            if (dir && *dir) {
+                g_ptr_array_add(settings->dictionary_dirs, g_strdup(dir));
+            }
         }
     }
 
@@ -1171,6 +1239,7 @@ AppSettings* settings_load(void) {
         ? json_object_get_array_member(obj, "dictionaries")
         : NULL;
     if (dicts) {
+        GHashTable *seen_paths = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
         for (guint i = 0; i < json_array_get_length(dicts); i++) {
             JsonNode *node = json_array_get_element(dicts, i);
             if (JSON_NODE_HOLDS_OBJECT(node)) {
@@ -1193,6 +1262,10 @@ AppSettings* settings_load(void) {
                         }
                     }
                     const char *effective_path = upgraded_path ? upgraded_path : path;
+                    if (!g_hash_table_add(seen_paths, g_strdup(effective_path))) {
+                        g_free(upgraded_path);
+                        continue;
+                    }
                     DictConfig *cfg = dict_config_new(name ? name : effective_path, effective_path, source);
                     cfg->enabled = enabled;
                     if (json_object_has_member(dobj, "format")) {
@@ -1203,6 +1276,7 @@ AppSettings* settings_load(void) {
                 }
             }
         }
+        g_hash_table_unref(seen_paths);
     }
 
     // Groups
@@ -1219,15 +1293,14 @@ AppSettings* settings_load(void) {
                     DictGroup *grp = dict_group_new(gname);
                     const char *gsource = json_string_member_or_null(gobj, "source");
                     if (gsource) {
-                        g_free(grp->source);
-                        grp->source = g_strdup(gsource);
+                        dict_group_set_source(grp, gsource);
                     }
                     JsonArray *members = json_object_has_member(gobj, "members")
                         ? json_object_get_array_member(gobj, "members")
                         : NULL;
                     if (members) {
                         for (guint j = 0; j < json_array_get_length(members); j++) {
-                            g_ptr_array_add(grp->members, g_strdup(json_array_get_string_element(members, j)));
+                            dict_group_add_member(grp, json_array_get_string_element(members, j));
                         }
                     }
                     g_ptr_array_add(settings->dictionary_groups, grp);
@@ -1423,7 +1496,11 @@ void settings_save(AppSettings *settings) {
     
     // Release lock before I/O if possible? No, we need the JSON node to be stable.
     // json_generator_to_file might be slow, but it's safe since it's on the main thread mostly.
-    json_generator_to_file(gen, path, NULL);
+    GError *error = NULL;
+    if (!json_generator_to_file(gen, path, &error)) {
+        g_warning("Failed to save settings: %s", error->message);
+        g_error_free(error);
+    }
 
     g_object_unref(gen);
     json_node_free(node);
@@ -1570,29 +1647,25 @@ gboolean settings_import_dictionary(AppSettings *settings, const char *src_path)
     }
 
     DictFormat fmt = dict_detect_format(src_path);
+    static const char *const import_suffixes[] = {
+        ".dsl.dz", ".dsl", ".ifo", ".mdx", ".bgl", ".slob", ".zim", ".zimaa", ".wiki",
+        ".xdxf.dz", ".xdxf", ".index", ".dct",
+        ".tar.bz2", ".tar.gz", ".tar.xz", ".tgz", ".xdxf.zip", "xdxf.zip"
+    };
     const char *primary_suffix = NULL;
-    switch (fmt) {
-        case DICT_FORMAT_DSL:
-            primary_suffix = ends_with_ci(src_path, ".dsl.dz") ? ".dsl.dz" : ".dsl";
-            break;
-        case DICT_FORMAT_STARDICT:
-            primary_suffix = ".ifo";
-            break;
-        case DICT_FORMAT_MDX:
-            primary_suffix = ".mdx";
-            break;
-        case DICT_FORMAT_BGL:
-            primary_suffix = ".bgl";
-            break;
-        default:
-            break;
+    for (gsize i = 0; i < G_N_ELEMENTS(import_suffixes) && !primary_suffix; i++) {
+        if (ends_with_ci(src_path, import_suffixes[i])) {
+            primary_suffix = import_suffixes[i];
+        }
+    }
+    if (!primary_suffix) {
+        g_free(dest_dir);
+        return FALSE;
     }
 
     char *basename = g_path_get_basename(src_path);
-    char *stem = (primary_suffix && ends_with_ci(basename, primary_suffix))
-        ? g_strndup(basename, strlen(basename) - strlen(primary_suffix))
-        : strip_suffix_dup(basename, strrchr(basename, '.') ? strrchr(basename, '.') : "");
-    char *dest = build_unique_import_path(dest_dir, stem, primary_suffix ? primary_suffix : "");
+    char *stem = strip_suffix_dup(basename, primary_suffix);
+    char *dest = build_unique_import_path(dest_dir, stem, primary_suffix);
     GError *err = NULL;
     gboolean ok = copy_path_recursive(src_path, dest, &err);
 
@@ -1678,6 +1751,38 @@ gboolean settings_import_dictionary(AppSettings *settings, const char *src_path)
 
         g_free(without_dz_src);
         g_free(without_dz_dest);
+    } else if (ok && fmt == DICT_FORMAT_DICTD) {
+        char *src_root = strip_suffix_dup(src_path, ".index");
+        char *dest_root = strip_suffix_dup(dest, ".index");
+        const char *data_suffixes[] = { ".dict.dz", ".dict", ".DICT.DZ", ".DICT" };
+        char *src_data = find_existing_sibling(src_root, data_suffixes, G_N_ELEMENTS(data_suffixes), FALSE);
+        if (src_data) {
+            char *dest_data = g_strconcat(dest_root, src_data + strlen(src_root), NULL);
+            ok = copy_path_recursive(src_data, dest_data, &err);
+            g_free(dest_data);
+        } else {
+            g_set_error(&err, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                        "Dictd import needs the matching .dict file");
+            ok = FALSE;
+        }
+        g_free(src_data);
+        g_free(src_root);
+        g_free(dest_root);
+    } else if (ok && fmt == DICT_FORMAT_ZIM && ends_with_ci(src_path, ".zimaa")) {
+        /* The other parts of a split archive: .zimab, .zimac, ... */
+        for (int part = 1; ok && part < 26 * 26; part++) {
+            char *src_part = g_strndup(src_path, strlen(src_path) - 2);
+            char *dest_part = g_strndup(dest, strlen(dest) - 2);
+            char *src_file = g_strdup_printf("%s%c%c", src_part, 'a' + part / 26, 'a' + part % 26);
+            char *dest_file = g_strdup_printf("%s%c%c", dest_part, 'a' + part / 26, 'a' + part % 26);
+            gboolean exists = g_file_test(src_file, G_FILE_TEST_EXISTS);
+            if (exists) ok = copy_path_recursive(src_file, dest_file, &err);
+            g_free(src_part);
+            g_free(dest_part);
+            g_free(src_file);
+            g_free(dest_file);
+            if (!exists) break;
+        }
     } else if (ok && fmt == DICT_FORMAT_BGL) {
         char *src_root = strip_suffix_dup(src_path, ".bgl");
         char *dest_root = strip_suffix_dup(dest, ".bgl");
@@ -1711,6 +1816,7 @@ gboolean settings_import_dictionary(AppSettings *settings, const char *src_path)
     if (!ok) {
         remove_dictionary_payload_for_path(dest);
         if (err) {
+            g_warning("Failed to import %s: %s", src_path, err->message);
             g_error_free(err);
         }
         g_free(dest_dir);
@@ -1837,11 +1943,23 @@ void settings_move_dictionary(AppSettings *settings, const char *id, int directi
 }
 
 void settings_create_group(AppSettings *settings, const char *name, GPtrArray *dict_ids) {
-    DictGroup *grp = dict_group_new(name);
-    for (guint i = 0; i < dict_ids->len; i++) {
-        g_ptr_array_add(grp->members, g_strdup(g_ptr_array_index(dict_ids, i)));
+    g_mutex_lock(&settings->mutex);
+    /* Group ids come from the name, so the same name means the same group */
+    DictGroup *grp = NULL;
+    for (guint i = 0; i < settings->dictionary_groups->len && !grp; i++) {
+        DictGroup *existing = g_ptr_array_index(settings->dictionary_groups, i);
+        if (g_strcmp0(existing->source, "guessed") != 0 && g_strcmp0(existing->name, name) == 0) {
+            grp = existing;
+        }
     }
-    g_ptr_array_add(settings->dictionary_groups, grp);
+    if (!grp) {
+        grp = dict_group_new(name);
+        g_ptr_array_add(settings->dictionary_groups, grp);
+    }
+    for (guint i = 0; i < dict_ids->len; i++) {
+        dict_group_add_member(grp, g_ptr_array_index(dict_ids, i));
+    }
+    g_mutex_unlock(&settings->mutex);
 }
 
 gboolean settings_upsert_guessed_group(AppSettings *settings, const char *name, const char *dict_id) {
@@ -1886,8 +2004,7 @@ gboolean settings_upsert_guessed_group(AppSettings *settings, const char *name, 
     }
 
     DictGroup *grp = dict_group_new(name);
-    g_free(grp->source);
-    grp->source = g_strdup("guessed");
+    dict_group_set_source(grp, "guessed");
     g_ptr_array_add(grp->members, g_strdup(dict_id));
     g_ptr_array_add(settings->dictionary_groups, grp);
     g_mutex_unlock(&settings->mutex);
@@ -1895,12 +2012,14 @@ gboolean settings_upsert_guessed_group(AppSettings *settings, const char *name, 
 }
 
 void settings_remove_group(AppSettings *settings, const char *id) {
+    g_mutex_lock(&settings->mutex);
     for (guint i = 0; i < settings->dictionary_groups->len; i++) {
         DictGroup *grp = g_ptr_array_index(settings->dictionary_groups, i);
         if (strcmp(grp->id, id) == 0) {
             // g_ptr_array_remove_index calls dict_group_free via the array's destroy func
             g_ptr_array_remove_index(settings->dictionary_groups, i);
-            return;
+            break;
         }
     }
+    g_mutex_unlock(&settings->mutex);
 }

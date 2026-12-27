@@ -28,7 +28,6 @@ typedef struct DictEntry {
     char *dict_id;        /* Cached stable dictionary id derived from path */
     DictFormat format;
     DictMmap *dict;       /* The loaded, mapped, indexed dictionary */
-    gboolean has_matches; /* Set during search if this dict has matches */
     char *guessed_lang_group; /* Lazily computed volatile language group like "English->Hindi" */
     char *icon_path;
     int ref_count;        /* Reference counter for lifecycle management */
@@ -47,17 +46,26 @@ typedef enum {
 /* Callback for streaming loader: called for each dictionary found */
 typedef void (*DictLoaderCallback)(DictEntry *entry, DictLoaderEventType event, void *user_data);
 
-/* Scan a directory recursively for supported dictionary files.
- * Returns a linked list of DictEntry. Caller owns the list. */
-DictEntry* dict_loader_scan_directory(const char *dirpath);
+/* Decides whether a discovered file is loaded. */
+typedef gboolean (*DictLoaderFilter)(const char *path, void *user_data);
 
-/* Streaming version: calls callback for each loaded dictionary */
+/* Finds the dictionary files in the given folders (and among the given files)
+ * without opening them: GPtrArray<char*>, sorted, each dictionary once. */
+GPtrArray *dict_loader_collect_files(char **paths, int n_paths,
+                                     volatile gint *cancel_flag,
+                                     gint expected_generation);
+
+/* Loads the dictionaries below a directory. `filter` may be NULL.
+ * Returns a linked list of DictEntry. Caller owns the list. */
+DictEntry* dict_loader_scan_directory(const char *dirpath, DictLoaderFilter filter, void *user_data);
+
+/* Streaming version: reports each dictionary. The entry passed with FINISHED
+ * belongs to the callback; the others are only valid during the call. */
 void dict_loader_scan_paths_streaming(char **paths, int n_paths,
                                       DictLoaderCallback callback, 
                                       void *user_data,
                                       volatile gint *cancel_flag,
-                                      gint expected_generation,
-                                      GCancellable *cancellable);
+                                      gint expected_generation);
 
 /* Lifecycle management: ref/unref */
 void dict_entry_ref(DictEntry *entry);

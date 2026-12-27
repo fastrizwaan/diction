@@ -13,6 +13,11 @@ static void (*scan_toggle_cb)(void) = NULL;
 static void (*quit_app_cb)(void) = NULL;
 static gboolean current_scan_active = FALSE;
 static char *owned_bus_name = NULL;
+static guint watcher_id = 0;
+static guint menu_revision = 1;
+static gulong visible_handler_id = 0;
+
+#define MENU_ITEM_COUNT 4
 
 static const char *tray_icon_name(void) {
     GdkDisplay *display = gdk_display_get_default();
@@ -80,6 +85,10 @@ static const gchar dbusmenu_xml[] =
 "      <arg name='name' type='s' direction='in'/>"
 "      <arg name='value' type='v' direction='out'/>"
 "    </method>"
+"    <method name='AboutToShow'>"
+"      <arg name='id' type='i' direction='in'/>"
+"      <arg name='needUpdate' type='b' direction='out'/>"
+"    </method>"
 "    <method name='Event'>"
 "      <arg name='id' type='i' direction='in'/>"
 "      <arg name='eventId' type='s' direction='in'/>"
@@ -93,84 +102,61 @@ static const gchar dbusmenu_xml[] =
 "  </interface>"
 "</node>";
 
-/* Build the DBusMenu layout */
-static GVariant* build_dbusmenu_layout(void) {
-    GVariantBuilder b;
-    g_variant_builder_init(&b, G_VARIANT_TYPE("(ia{sv}av)"));
-    
-    // Root item (id 0)
-    g_variant_builder_add(&b, "i", 0);
-    
+/* Properties of one menu item: 0 root, 1 show/hide, 2 scan, 3 separator, 4 quit */
+static GVariant *build_menu_item_properties(int id) {
     GVariantBuilder props;
     g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&b, "a{sv}", &props);
-    
+
+    if (id == 0) {
+        g_variant_builder_add(&props, "{sv}", "children-display", g_variant_new_string("submenu"));
+        return g_variant_builder_end(&props);
+    }
+    if (id == 3) {
+        g_variant_builder_add(&props, "{sv}", "type", g_variant_new_string("separator"));
+    } else {
+        gboolean is_visible = main_win_ref && gtk_widget_get_visible(GTK_WIDGET(main_win_ref));
+        const char *label = id == 1 ? (is_visible ? "Hide Diction" : "Show Diction")
+                          : id == 2 ? "Scan Popup Enabled"
+                          : "Quit";
+        g_variant_builder_add(&props, "{sv}", "label", g_variant_new_string(label));
+        g_variant_builder_add(&props, "{sv}", "enabled", g_variant_new_boolean(TRUE));
+    }
+    if (id == 2) {
+        g_variant_builder_add(&props, "{sv}", "toggle-type", g_variant_new_string("checkmark"));
+        g_variant_builder_add(&props, "{sv}", "toggle-state", g_variant_new_int32(current_scan_active ? 1 : 0));
+    }
+    g_variant_builder_add(&props, "{sv}", "visible", g_variant_new_boolean(TRUE));
+    return g_variant_builder_end(&props);
+}
+
+static GVariant *build_dbusmenu_layout(int parent_id) {
     GVariantBuilder children;
     g_variant_builder_init(&children, G_VARIANT_TYPE("av"));
-    
-    // Item 1: Show/Hide
-    GVariantBuilder i1;
-    g_variant_builder_init(&i1, G_VARIANT_TYPE("(ia{sv}av)"));
-    g_variant_builder_add(&i1, "i", 1);
-    GVariantBuilder p1;
-    g_variant_builder_init(&p1, G_VARIANT_TYPE("a{sv}"));
-    gboolean is_visible = main_win_ref && gtk_widget_get_visible(GTK_WIDGET(main_win_ref));
-    g_variant_builder_add(&p1, "{sv}", "label", g_variant_new_string(is_visible ? "Hide Diction" : "Show Diction"));
-    g_variant_builder_add(&p1, "{sv}", "visible", g_variant_new_boolean(TRUE));
-    g_variant_builder_add(&p1, "{sv}", "enabled", g_variant_new_boolean(TRUE));
-    g_variant_builder_add(&i1, "a{sv}", &p1);
-    GVariantBuilder c1;
-    g_variant_builder_init(&c1, G_VARIANT_TYPE("av"));
-    g_variant_builder_add(&i1, "av", &c1);
-    g_variant_builder_add(&children, "v", g_variant_builder_end(&i1));
+    if (parent_id == 0) {
+        for (int id = 1; id <= MENU_ITEM_COUNT; id++) {
+            g_variant_builder_add(&children, "v", build_dbusmenu_layout(id));
+        }
+    }
+    return g_variant_new("(i@a{sv}av)", parent_id, build_menu_item_properties(parent_id), &children);
+}
 
-    // Item 2: Enable Scan Popup
-    GVariantBuilder i2;
-    g_variant_builder_init(&i2, G_VARIANT_TYPE("(ia{sv}av)"));
-    g_variant_builder_add(&i2, "i", 2);
-    GVariantBuilder p2;
-    g_variant_builder_init(&p2, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&p2, "{sv}", "label", g_variant_new_string("Scan Popup Enabled"));
-    g_variant_builder_add(&p2, "{sv}", "toggle-type", g_variant_new_string("checkmark"));
-    g_variant_builder_add(&p2, "{sv}", "toggle-state", g_variant_new_int32(current_scan_active ? 1 : 0));
-    g_variant_builder_add(&p2, "{sv}", "visible", g_variant_new_boolean(TRUE));
-    g_variant_builder_add(&p2, "{sv}", "enabled", g_variant_new_boolean(TRUE));
-    g_variant_builder_add(&i2, "a{sv}", &p2);
-    GVariantBuilder c2;
-    g_variant_builder_init(&c2, G_VARIANT_TYPE("av"));
-    g_variant_builder_add(&i2, "av", &c2);
-    g_variant_builder_add(&children, "v", g_variant_builder_end(&i2));
+/* Menu hosts keep their copy until they see a higher revision. */
+static void menu_changed(void) {
+    menu_revision++;
+    if (dbus_conn && dbusmenu_id) {
+        g_dbus_connection_emit_signal(dbus_conn,
+                                      NULL,
+                                      "/StatusNotifierItem/Menu",
+                                      "com.canonical.dbusmenu",
+                                      "LayoutUpdated",
+                                      g_variant_new("(ui)", menu_revision, 0),
+                                      NULL);
+    }
+}
 
-    // Item 3: Separator
-    GVariantBuilder i3;
-    g_variant_builder_init(&i3, G_VARIANT_TYPE("(ia{sv}av)"));
-    g_variant_builder_add(&i3, "i", 3);
-    GVariantBuilder p3;
-    g_variant_builder_init(&p3, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&p3, "{sv}", "type", g_variant_new_string("separator"));
-    g_variant_builder_add(&i3, "a{sv}", &p3);
-    GVariantBuilder c3;
-    g_variant_builder_init(&c3, G_VARIANT_TYPE("av"));
-    g_variant_builder_add(&i3, "av", &c3);
-    g_variant_builder_add(&children, "v", g_variant_builder_end(&i3));
-
-    // Item 4: Quit
-    GVariantBuilder i4;
-    g_variant_builder_init(&i4, G_VARIANT_TYPE("(ia{sv}av)"));
-    g_variant_builder_add(&i4, "i", 4);
-    GVariantBuilder p4;
-    g_variant_builder_init(&p4, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&p4, "{sv}", "label", g_variant_new_string("Quit"));
-    g_variant_builder_add(&p4, "{sv}", "visible", g_variant_new_boolean(TRUE));
-    g_variant_builder_add(&p4, "{sv}", "enabled", g_variant_new_boolean(TRUE));
-    g_variant_builder_add(&i4, "a{sv}", &p4);
-    GVariantBuilder c4;
-    g_variant_builder_init(&c4, G_VARIANT_TYPE("av"));
-    g_variant_builder_add(&i4, "av", &c4);
-    g_variant_builder_add(&children, "v", g_variant_builder_end(&i4));
-    
-    g_variant_builder_add(&b, "av", &children);
-    return g_variant_builder_end(&b);
+static void on_main_window_visible_changed(GObject *object, GParamSpec *pspec, gpointer user_data) {
+    (void)object; (void)pspec; (void)user_data;
+    menu_changed();
 }
 
 static void dbusmenu_handle_method(GDBusConnection *connection,
@@ -184,17 +170,48 @@ static void dbusmenu_handle_method(GDBusConnection *connection,
     (void)connection; (void)sender; (void)object_path; (void)interface_name; (void)user_data;
     
     if (g_strcmp0(method_name, "GetLayout") == 0) {
-        g_dbus_method_invocation_return_value(invocation, g_variant_new("(u@*)", 1, build_dbusmenu_layout()));
+        gint32 parent_id = 0;
+        g_variant_get_child(parameters, 0, "i", &parent_id);
+        if (parent_id < 0 || parent_id > MENU_ITEM_COUNT) {
+            g_dbus_method_invocation_return_error(invocation, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS, "Unknown menu item");
+            return;
+        }
+        g_dbus_method_invocation_return_value(invocation,
+            g_variant_new("(u@(ia{sv}av))", menu_revision, build_dbusmenu_layout(parent_id)));
     } else if (g_strcmp0(method_name, "GetGroupProperties") == 0) {
         GVariantBuilder b;
         g_variant_builder_init(&b, G_VARIANT_TYPE("a(ia{sv})"));
+        GVariant *ids = g_variant_get_child_value(parameters, 0);
+        gsize n_ids = g_variant_n_children(ids);
+        for (gsize i = 0; i < (n_ids ? n_ids : MENU_ITEM_COUNT + 1); i++) {
+            gint32 id = (gint32)i; /* no ids means every item */
+            if (n_ids) g_variant_get_child(ids, i, "i", &id);
+            if (id >= 0 && id <= MENU_ITEM_COUNT) {
+                g_variant_builder_add(&b, "(i@a{sv})", id, build_menu_item_properties(id));
+            }
+        }
+        g_variant_unref(ids);
         g_dbus_method_invocation_return_value(invocation, g_variant_new("(a(ia{sv}))", &b));
     } else if (g_strcmp0(method_name, "GetProperty") == 0) {
-        g_dbus_method_invocation_return_value(invocation, g_variant_new("(v)", g_variant_new_string("")));
+        gint32 id = 0;
+        const gchar *name = NULL;
+        g_variant_get(parameters, "(i&s)", &id, &name);
+        GVariant *props = id >= 0 && id <= MENU_ITEM_COUNT
+            ? g_variant_ref_sink(build_menu_item_properties(id)) : NULL;
+        GVariant *value = props ? g_variant_lookup_value(props, name, NULL) : NULL;
+        if (value) {
+            g_dbus_method_invocation_return_value(invocation, g_variant_new("(v)", value));
+            g_variant_unref(value);
+        } else {
+            g_dbus_method_invocation_return_error(invocation, G_DBUS_ERROR, G_DBUS_ERROR_INVALID_ARGS, "Unknown property");
+        }
+        g_clear_pointer(&props, g_variant_unref);
+    } else if (g_strcmp0(method_name, "AboutToShow") == 0) {
+        g_dbus_method_invocation_return_value(invocation, g_variant_new("(b)", FALSE));
     } else if (g_strcmp0(method_name, "Event") == 0) {
         gint32 id;
         const gchar *event_id;
-        g_variant_get(parameters, "(isvu)", &id, &event_id, NULL, NULL);
+        g_variant_get(parameters, "(i&svu)", &id, &event_id, NULL, NULL);
         if (g_strcmp0(event_id, "clicked") == 0) {
             if (id == 1) {
                 // Show/Hide
@@ -320,29 +337,15 @@ static void register_sni_cb(GObject *source_object, GAsyncResult *res, gpointer 
     }
 }
 
-static void register_sni_with_watcher(void) {
-    if (!dbus_conn || !owned_bus_name) return;
-
-    GVariant *args = g_variant_new("(s)", owned_bus_name);
-    
-    // Attempt KDE watcher
-    g_dbus_connection_call(dbus_conn,
-        "org.kde.StatusNotifierWatcher",
+/* The watcher belongs to the desktop shell and may start after us, or restart. */
+static void on_watcher_appeared(GDBusConnection *connection, const gchar *name,
+                                const gchar *name_owner, gpointer user_data) {
+    (void)name_owner; (void)user_data;
+    if (!owned_bus_name) return;
+    g_dbus_connection_call(connection,
+        name,
         "/StatusNotifierWatcher",
         "org.kde.StatusNotifierWatcher",
-        "RegisterStatusNotifierItem",
-        args,
-        NULL,
-        G_DBUS_CALL_FLAGS_NONE,
-        -1,
-        NULL,
-        register_sni_cb, NULL);
-
-    // Also attempt Freedesktop watcher for compatibility
-    g_dbus_connection_call(dbus_conn,
-        "org.freedesktop.StatusNotifierWatcher",
-        "/StatusNotifierWatcher",
-        "org.freedesktop.StatusNotifierWatcher",
         "RegisterStatusNotifierItem",
         g_variant_new("(s)", owned_bus_name),
         NULL,
@@ -400,7 +403,9 @@ static void on_bus_acquired(GDBusConnection *connection, const gchar *name, gpoi
     g_dbus_node_info_unref(sni_info);
     g_dbus_node_info_unref(dbusmenu_info);
     
-    register_sni_with_watcher();
+    watcher_id = g_bus_watch_name_on_connection(connection, "org.kde.StatusNotifierWatcher",
+                                                G_BUS_NAME_WATCHER_FLAGS_NONE,
+                                                on_watcher_appeared, NULL, NULL, NULL);
 }
 
 
@@ -427,10 +432,25 @@ void tray_icon_init(GtkApplication *app, GtkWindow *main_window,
     const char *app_id = g_application_get_application_id(G_APPLICATION(app));
     owned_bus_name = g_strdup(app_id ? app_id : "io.github.fastrizwaan.diction");
 
+    if (main_window) {
+        visible_handler_id = g_signal_connect(main_window, "notify::visible",
+                                              G_CALLBACK(on_main_window_visible_changed), NULL);
+        g_object_add_weak_pointer(G_OBJECT(main_window), (gpointer *)&main_win_ref);
+    }
+
     on_bus_acquired(conn, owned_bus_name, NULL);
 }
 
 void tray_icon_destroy(void) {
+    if (watcher_id != 0) {
+        g_bus_unwatch_name(watcher_id);
+        watcher_id = 0;
+    }
+    if (main_win_ref) {
+        g_clear_signal_handler(&visible_handler_id, main_win_ref);
+        g_object_remove_weak_pointer(G_OBJECT(main_win_ref), (gpointer *)&main_win_ref);
+    }
+    visible_handler_id = 0;
     if (dbus_conn) {
         if (dbusmenu_id != 0) {
             g_dbus_connection_unregister_object(dbus_conn, dbusmenu_id);
@@ -461,16 +481,7 @@ void tray_icon_destroy(void) {
 }
 
 void tray_icon_set_scan_active(gboolean active) {
+    if (current_scan_active == active) return;
     current_scan_active = active;
-    if (dbus_conn && dbusmenu_id) {
-        char menu_path[128];
-        snprintf(menu_path, sizeof(menu_path), "/StatusNotifierItem/Menu");
-        g_dbus_connection_emit_signal(dbus_conn,
-                                      NULL,
-                                      menu_path,
-                                      "com.canonical.dbusmenu",
-                                      "LayoutUpdated",
-                                      g_variant_new("(ui)", 1, 0),
-                                      NULL);
-    }
+    menu_changed();
 }

@@ -79,10 +79,12 @@ static const LanguageAlias language_aliases[] = {
     { "fra", "French" },
     { "fre", "French" },
     { "français", "French" },
+    { "française", "French" },
     { "spanish", "Spanish" },
     { "es", "Spanish" },
     { "spa", "Spanish" },
     { "español", "Spanish" },
+    { "española", "Spanish" },
     { "german", "German" },
     { "de", "German" },
     { "deu", "German" },
@@ -115,6 +117,23 @@ static gboolean is_boundary_after(const char *after_pos) {
     return !is_token_char(g_utf8_get_char(after_pos));
 }
 
+/* Codes that are also common words, as in "Diccionario de ..." */
+static gboolean is_ambiguous_code(const char *alias) {
+    static const char *const words[] = { "de", "es", "el", "en", "he", "hi", "ja" };
+    for (guint i = 0; i < G_N_ELEMENTS(words); i++) {
+        if (strcmp(alias, words[i]) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+/* A code of a language pair, as in "en-de", "(de)" or a value of its own */
+static gboolean is_marked_as_code(const char *text_start, const char *pos, const char *after) {
+    static const char marks[] = "-()[]>.,/";
+    gboolean before_mark = pos > text_start && strchr(marks, pos[-1]);
+    gboolean after_mark = *after && strchr(marks, *after);
+    return before_mark || after_mark || (pos == text_start && !*after);
+}
+
 static gssize find_alias_position(const char *haystack_cf, const char *alias_cf) {
     if (!haystack_cf || !alias_cf || !*haystack_cf || !*alias_cf) {
         return -1;
@@ -123,7 +142,8 @@ static gssize find_alias_position(const char *haystack_cf, const char *alias_cf)
     const char *scan = haystack_cf;
     while ((scan = strstr(scan, alias_cf)) != NULL) {
         const char *after = scan + strlen(alias_cf);
-        if (is_boundary_before(haystack_cf, scan) && is_boundary_after(after)) {
+        if (is_boundary_before(haystack_cf, scan) && is_boundary_after(after) &&
+            (!is_ambiguous_code(alias_cf) || is_marked_as_code(haystack_cf, scan, after))) {
             return (gssize)(scan - haystack_cf);
         }
         scan = g_utf8_next_char(scan);

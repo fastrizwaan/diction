@@ -91,6 +91,10 @@ char* settings_dup_dictionary_name_by_id(AppSettings *settings, const char *id);
 gboolean settings_dictionary_enabled_by_path(AppSettings *settings, const char *path, gboolean default_enabled);
 gboolean settings_set_dictionary_enabled_by_id(AppSettings *settings, const char *id, gboolean enabled);
 char* settings_resolve_dictionary_name(const char *path);
+/* Name made from the file name, without opening the dictionary */
+char* settings_fallback_dictionary_name(const char *path);
+/* TRUE for the same file, and for the compressed and plain form of one dictionary */
+gboolean settings_paths_are_equivalent(const char *path1, const char *path2);
 void settings_scan_progress_notify(const char *path, int percent);
 void settings_scan_notify(const char *name, const char *path, int event_type);
 gboolean path_is_inside_dir(const char *path, const char *dir_path);

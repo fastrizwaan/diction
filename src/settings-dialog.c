@@ -101,6 +101,21 @@ static void settings_dialog_set_selected_dict_id(SettingsDialogData *data, const
     }
 }
 
+/* `data` belongs to the dialog, so the dialog has to outlive pending callbacks. */
+static SettingsDialogData *settings_dialog_hold(SettingsDialogData *data) {
+    g_object_ref(data->dialog);
+    return data;
+}
+
+static void settings_dialog_release(gpointer user_data) {
+    SettingsDialogData *data = user_data;
+    g_object_unref(data->dialog);
+}
+
+static void settings_dialog_idle_add(GSourceFunc func, SettingsDialogData *data) {
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, func, settings_dialog_hold(data), settings_dialog_release);
+}
+
 static void refresh_dictionary_lists(SettingsDialogData *data) {
     if (!settings_dialog_is_active(data)) {
         return;
@@ -149,24 +164,6 @@ static char *format_name_list(GPtrArray *names) {
     }
 
     return g_string_free(buf, FALSE);
-}
-
-static gboolean dialog_path_is_inside_dir(const char *path, const char *dir_path) {
-    if (!path || !dir_path) {
-        return FALSE;
-    }
-
-    char *canon_path = g_canonicalize_filename(path, NULL);
-    char *canon_dir = g_canonicalize_filename(dir_path, NULL);
-    char *canon_dir_sep = g_str_has_suffix(canon_dir, G_DIR_SEPARATOR_S)
-        ? g_strdup(canon_dir)
-        : g_strconcat(canon_dir, G_DIR_SEPARATOR_S, NULL);
-    gboolean inside = g_strcmp0(canon_path, canon_dir) == 0 ||
-                      g_str_has_prefix(canon_path, canon_dir_sep);
-    g_free(canon_path);
-    g_free(canon_dir);
-    g_free(canon_dir_sep);
-    return inside;
 }
 
 static gboolean hide_dictionary_feedback_banner(gpointer user_data) {
@@ -292,6 +289,7 @@ static void on_add_directory_response(GObject *source, GAsyncResult *result, gpo
     SettingsDialogData *data = user_data;
     if (!settings_dialog_is_active(data)) {
         g_object_unref(chooser);
+        settings_dialog_release(data);
         return;
     }
     GError *error = NULL;
@@ -331,6 +329,7 @@ static void on_add_directory_response(GObject *source, GAsyncResult *result, gpo
         g_error_free(error);
     }
     g_object_unref(chooser);
+    settings_dialog_release(data);
 }
 
 static void on_add_directory(GtkButton *btn, SettingsDialogData *data) {
@@ -338,7 +337,7 @@ static void on_add_directory(GtkButton *btn, SettingsDialogData *data) {
     GtkFileDialog *chooser = gtk_file_dialog_new();
     gtk_file_dialog_set_title(chooser, "Select Dictionary Directory");
     gtk_file_dialog_select_folder(chooser, data->parent_window, NULL,
-        on_add_directory_response, data);
+        on_add_directory_response, settings_dialog_hold(data));
 }
 
 static gboolean on_remove_directory_idle(gpointer user_data) {
@@ -361,7 +360,7 @@ static void on_remove_directory_clicked(GtkButton *btn, DirRemoveData *d) {
     GPtrArray *removed_names = g_ptr_array_new_with_free_func(g_free);
     for (guint i = 0; i < d->data->settings->dictionaries->len; i++) {
         DictConfig *cfg = g_ptr_array_index(d->data->settings->dictionaries, i);
-        if (dialog_path_is_inside_dir(cfg->path, d->path)) {
+        if (path_is_inside_dir(cfg->path, d->path)) {
             g_ptr_array_add(removed_names, g_strdup(cfg->name));
         }
     }
@@ -384,7 +383,7 @@ static void on_remove_directory_clicked(GtkButton *btn, DirRemoveData *d) {
     g_free(dir_name);
     g_ptr_array_free(removed_names, TRUE);
     if (d->data->reload_callback) d->data->reload_callback(d->data->user_data);
-    g_idle_add(on_remove_directory_idle, d->data);
+    settings_dialog_idle_add(on_remove_directory_idle, d->data);
 }
 
 static void on_rescan_directories(GtkButton *btn, SettingsDialogData *data) {
@@ -443,17 +442,30 @@ typedef struct {
     GThread            *worker;
     GPtrArray          *to_index;  /* DictEntry* list (reffed by us) */
     gint                closed;
+    gint                ref_count; /* the dialog and every posted update */
 } FtsIndexCtx;
+
+typedef enum {
+    FTS_ROW_BUSY,
+    FTS_ROW_INDEXED,
+    FTS_ROW_NOT_INDEXED,
+    FTS_ROW_FAILED
+} FtsRowState;
 
 typedef struct {
     FtsIndexCtx *ctx;
     char        *status;     /* newly allocated, main thread frees */
     char        *path;       /* newly allocated */
     gboolean     done;
-    gboolean     dict_done;
+    FtsRowState  row_state;
     guint        entry_done;
     guint        entry_total;
 } FtsIdleData;
+
+static void fts_index_ctx_unref(FtsIndexCtx *ctx)
+{
+    if (g_atomic_int_dec_and_test(&ctx->ref_count)) g_free(ctx);
+}
 
 static gboolean fts_idle_update(gpointer user_data)
 {
@@ -466,7 +478,7 @@ static gboolean fts_idle_update(gpointer user_data)
 
         /* Update per-row progress label */
         if (d->path && ctx->list) {
-            GtkWidget *row = GTK_WIDGET(gtk_list_box_get_row_at_index(ctx->list, 0));
+            GtkWidget *row = NULL;
             /* Walk rows to find matching path */
             for (int i = 0; ; i++) {
                 GtkListBoxRow *lr = gtk_list_box_get_row_at_index(ctx->list, i);
@@ -480,8 +492,12 @@ static gboolean fts_idle_update(gpointer user_data)
             if (row) {
                 GtkWidget *prog = g_object_get_data(G_OBJECT(row), "prog-label");
                 GtkWidget *spin = g_object_get_data(G_OBJECT(row), "row-spin");
-                if (d->dict_done) {
-                    if (prog) gtk_label_set_text(GTK_LABEL(prog), "✓ Indexed");
+                if (d->row_state != FTS_ROW_BUSY) {
+                    if (prog) {
+                        gtk_label_set_text(GTK_LABEL(prog),
+                            d->row_state == FTS_ROW_INDEXED ? "✓ Indexed" :
+                            d->row_state == FTS_ROW_FAILED ? "Failed" : "Not indexed");
+                    }
                     if (spin) {
                         gtk_spinner_stop(GTK_SPINNER(spin));
                         gtk_widget_set_visible(spin, FALSE);
@@ -499,6 +515,11 @@ static gboolean fts_idle_update(gpointer user_data)
         }
 
         if (d->done) {
+            /* The worker has nothing left to do; allow another run */
+            if (ctx->worker) {
+                g_thread_join(ctx->worker);
+                ctx->worker = NULL;
+            }
             if (ctx->stop_btn)  gtk_widget_set_sensitive(ctx->stop_btn, FALSE);
             if (ctx->start_btn) gtk_widget_set_sensitive(ctx->start_btn, TRUE);
             if (ctx->close_btn) {
@@ -508,6 +529,7 @@ static gboolean fts_idle_update(gpointer user_data)
         }
     }
 
+    fts_index_ctx_unref(ctx);
     g_free(d->status);
     g_free(d->path);
     g_free(d);
@@ -515,15 +537,16 @@ static gboolean fts_idle_update(gpointer user_data)
 }
 
 static void fts_post(FtsIndexCtx *ctx, const char *status, const char *path,
-                     gboolean done, gboolean dict_done,
+                     gboolean done, FtsRowState row_state,
                      guint edone, guint etotal)
 {
     FtsIdleData *d = g_new0(FtsIdleData, 1);
+    g_atomic_int_inc(&ctx->ref_count);
     d->ctx        = ctx;
     d->status     = status ? g_strdup(status) : NULL;
     d->path       = path   ? g_strdup(path)   : NULL;
     d->done       = done;
-    d->dict_done  = dict_done;
+    d->row_state  = row_state;
     d->entry_done = edone;
     d->entry_total= etotal;
     g_idle_add(fts_idle_update, d);
@@ -545,6 +568,7 @@ static gpointer fts_build_worker(gpointer user_data)
     FtsIndexCtx *ctx = user_data;
     GPtrArray   *list = ctx->to_index;
     guint        total = list ? list->len : 0;
+    guint        indexed = 0;
 
     for (guint di = 0; di < total; di++) {
         if (g_atomic_int_get(&ctx->cancel)) break;
@@ -556,7 +580,7 @@ static gpointer fts_build_worker(gpointer user_data)
         const char *dname = e->name;
 
         char *st = g_strdup_printf("Indexing %u of %u: %s", di + 1, total, dname ? dname : "?");
-        fts_post(ctx, st, dpath, FALSE, FALSE, 0, 0);
+        fts_post(ctx, st, dpath, FALSE, FTS_ROW_BUSY, 0, 0);
         g_free(st);
 
         /* Open builder */
@@ -565,7 +589,7 @@ static gpointer fts_build_worker(gpointer user_data)
         if (!builder) {
             fprintf(stderr, "[FTS Builder] %s\n", err ? err->message : "?");
             g_clear_error(&err);
-            fts_post(ctx, NULL, dpath, FALSE, TRUE, 0, 0);
+            fts_post(ctx, NULL, dpath, FALSE, FTS_ROW_FAILED, 0, 0);
             continue;
         }
 
@@ -574,7 +598,7 @@ static gpointer fts_build_worker(gpointer user_data)
 
         if (!dmmap || !dmmap->index) {
             dict_fts_builder_abort(builder);
-            fts_post(ctx, NULL, dpath, FALSE, TRUE, 0, 0);
+            fts_post(ctx, NULL, dpath, FALSE, FTS_ROW_FAILED, 0, 0);
             continue;
         }
 
@@ -614,30 +638,31 @@ static gpointer fts_build_worker(gpointer user_data)
                 dict_fts_builder_commit_batch(builder);
                 batch = 0;
                 if ((si & 0x3FF) == 0)
-                    fts_post(ctx, NULL, dpath, FALSE, FALSE, (guint)si, (guint)count);
+                    fts_post(ctx, NULL, dpath, FALSE, FTS_ROW_BUSY, (guint)si, (guint)count);
             }
         }
         g_free(sorted_indices);
 
+        FtsRowState row_state = FTS_ROW_NOT_INDEXED;
         if (g_atomic_int_get(&ctx->cancel)) {
             dict_fts_builder_abort(builder);
         } else {
             gboolean ok = dict_fts_builder_finish(builder, &err);
+            row_state = ok ? FTS_ROW_INDEXED : FTS_ROW_FAILED;
+            if (ok) indexed++;
             if (!ok) {
                 fprintf(stderr, "[FTS Builder] finish: %s\n", err ? err->message : "?");
                 g_clear_error(&err);
             }
         }
 
-        fts_post(ctx, NULL, dpath, FALSE, TRUE, 0, 0);
+        fts_post(ctx, NULL, dpath, FALSE, row_state, 0, 0);
     }
 
     char *final_st = g_atomic_int_get(&ctx->cancel)
         ? g_strdup("Indexing stopped.")
-        : g_strdup_printf("Done — %u dictionar%s indexed.",
-                          total, total == 1 ? "y" : "ies");
-    fts_post(ctx, final_st, NULL, TRUE, FALSE, 0, 0);
-    g_free(final_st);
+        : g_strdup_printf("Done — %u of %u dictionar%s indexed.",
+                          indexed, total, total == 1 ? "y" : "ies");
 
     /* Unref all entries */
     if (list) {
@@ -648,6 +673,9 @@ static gpointer fts_build_worker(gpointer user_data)
         ctx->to_index = NULL;
     }
 
+    /* Last, because the main thread joins this one when it sees "done" */
+    fts_post(ctx, final_st, NULL, TRUE, FTS_ROW_BUSY, 0, 0);
+    g_free(final_st);
     return NULL;
 }
 
@@ -734,7 +762,7 @@ static void on_fts_dialog_closed(FtsIndexCtx *ctx)
         g_ptr_array_free(ctx->to_index, TRUE);
         ctx->to_index = NULL;
     }
-    g_free(ctx);
+    fts_index_ctx_unref(ctx);
 }
 
 static void show_fts_builder_dialog(SettingsDialogData *sdd, GtkWindow *parent, gboolean auto_start)
@@ -743,6 +771,7 @@ static void show_fts_builder_dialog(SettingsDialogData *sdd, GtkWindow *parent, 
     ctx->sdd    = sdd;
     ctx->cancel = 0;
     ctx->closed = 0;
+    ctx->ref_count = 1;
 
     AdwDialog *dialog = ADW_DIALOG(adw_dialog_new());
     adw_dialog_set_title(dialog, "Build Full Text Search Index");
@@ -789,11 +818,11 @@ static void show_fts_builder_dialog(SettingsDialogData *sdd, GtkWindow *parent, 
     if (sdd && sdd->settings) {
         for (guint i = 0; i < sdd->settings->dictionaries->len; i++) {
             DictConfig *cfg = g_ptr_array_index(sdd->settings->dictionaries, i);
-            if (!cfg->enabled) continue;
+            if (!cfg->enabled || cfg->format == DICT_FORMAT_WIKI) continue;
 
             gboolean already = dict_fts_index_exists(cfg->path);
 
-            GtkWidget *row = adw_action_row_new();
+            GtkWidget *row = new_plain_action_row();
             adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
                                           cfg->name && *cfg->name ? cfg->name : cfg->path);
             adw_action_row_set_subtitle(ADW_ACTION_ROW(row), cfg->path);
@@ -942,6 +971,9 @@ typedef struct {
     int failed_count;
     int total_dirs;
     gboolean call_reload;
+    gboolean is_import;
+    void (*reload_callback)(void *); /* copied: `data` may be gone by then */
+    void *reload_user_data;
     gboolean cancelled;
     gboolean scan_done_received;
     gboolean completion_handled;
@@ -969,15 +1001,14 @@ typedef struct {
     char *path;
     int event_type; /* ScanIdleEvent or DictLoaderEventType */
     gboolean is_progress_update;
-    gboolean is_status_update;
     int progress;
 } ScanIdleData;
 
 typedef struct {
     ScanContext *ctx;
+    AppSettings *settings; /* ctx->data may go away while files are copied */
     char **dirs;
     int n_dirs;
-    GListModel *files; /* Opt: if set, we handle these files */
     gboolean is_import;
 } ScanThreadArgs;
 
@@ -1034,7 +1065,7 @@ static gboolean scan_context_matches_path(ScanContext *ctx,
     }
 
     for (int i = 0; i < ctx->n_scan_dirs; i++) {
-        if (ctx->scan_dirs[i] && g_str_has_prefix(canonical_path, ctx->scan_dirs[i])) {
+        if (path_is_inside_dir(canonical_path, ctx->scan_dirs[i])) {
             return TRUE;
         }
     }
@@ -1061,7 +1092,8 @@ static void scan_context_update_processing_status(ScanContext *ctx) {
 
 static void scan_context_finish_ui_if_ready(ScanContext *ctx) {
     if (scan_context_is_closed(ctx) || ctx->completion_handled ||
-        !ctx->scan_done_received || ctx->processed_count < ctx->found_count) {
+        !ctx->scan_done_received ||
+        (!ctx->cancelled && ctx->processed_count < ctx->found_count)) {
         return;
     }
 
@@ -1073,7 +1105,7 @@ static void scan_context_finish_ui_if_ready(ScanContext *ctx) {
     if (ctx->failed_count > 0) {
         g_snprintf(buf, sizeof(buf), "%s — %d loaded, %d failed",
                    ctx->cancelled ? "Scan canceled" : "Scan complete",
-                   ctx->found_count - ctx->failed_count,
+                   MAX(ctx->processed_count - ctx->failed_count, 0),
                    ctx->failed_count);
     } else {
         g_snprintf(buf, sizeof(buf), "%s — %d dictionaries found",
@@ -1094,7 +1126,14 @@ static void scan_context_finish_ui_if_ready(ScanContext *ctx) {
         ctx->data && settings_dialog_is_active(ctx->data)) {
         refresh_dictionary_lists(ctx->data);
     }
-    if (!ctx->cancelled && !ctx->call_reload &&
+    /* Copies made before an import was stopped are kept, so load those too */
+    gboolean imported = ctx->is_import && ctx->processed_count > ctx->failed_count;
+    if (imported && ctx->data && settings_dialog_is_active(ctx->data)) {
+        present_dictionary_feedback(ctx->data, 0, (guint)(ctx->processed_count - ctx->failed_count), 0,
+                                    "Imported dictionaries");
+        refresh_dictionary_lists(ctx->data);
+    }
+    if ((!ctx->cancelled || imported) && !ctx->call_reload &&
         ctx->data && settings_dialog_is_active(ctx->data) && ctx->data->reload_callback) {
         ctx->data->reload_callback(ctx->data->user_data);
     }
@@ -1105,6 +1144,12 @@ static gboolean scan_idle_add_entry(gpointer user_data) {
     ScanContext *ctx = sid->ctx;
 
     if (scan_context_is_closed(ctx)) {
+        /* Dictionaries were added or copied, but the dialog was closed early */
+        if (sid->event_type == -1 && !sid->is_progress_update && !ctx->call_reload &&
+            !ctx->completion_handled && ctx->reload_callback) {
+            ctx->completion_handled = TRUE;
+            ctx->reload_callback(ctx->reload_user_data);
+        }
         g_free(sid->name);
         g_free(sid->path);
         scan_context_unref(ctx);
@@ -1112,11 +1157,7 @@ static gboolean scan_idle_add_entry(gpointer user_data) {
         return G_SOURCE_REMOVE;
     }
 
-    if (sid->is_status_update) {
-        if (ctx->status_label) {
-            gtk_label_set_text(GTK_LABEL(ctx->status_label), sid->name ? sid->name : "");
-        }
-    } else if (sid->is_progress_update) {
+    if (sid->is_progress_update) {
         /* Progress update for an existing row */
         if (sid->path && ctx->row_map) {
             gpointer val = g_hash_table_lookup(ctx->row_map, sid->path);
@@ -1179,13 +1220,7 @@ static gboolean scan_idle_add_entry(gpointer user_data) {
         }
         ctx->found_count++;
         scan_context_update_processing_status(ctx);
-        
-        /* If it's an import-start event, immediately trigger the started-import UI */
-        if (sid->event_type == SCAN_EVENT_IMPORT_START) sid->event_type = SCAN_EVENT_IMPORT_START; 
-        /* fall through logic conceptually... but here we just continue to next blocks if we didn't exit */
-    }
-    
-    if (sid->event_type == SCAN_EVENT_LOAD_START || sid->event_type == DICT_LOADER_EVENT_STARTED) {
+    } else if (sid->event_type == SCAN_EVENT_LOAD_START || sid->event_type == DICT_LOADER_EVENT_STARTED) {
         /* A specific path has just begun loading — promote it to top with spinner */
         if (sid->path && ctx->row_map) {
             GtkWidget *row = g_hash_table_lookup(ctx->row_map, sid->path);
@@ -1219,73 +1254,43 @@ static gboolean scan_idle_add_entry(gpointer user_data) {
                 g_object_unref(row);
             }
         }
-    } else if (sid->event_type == SCAN_EVENT_IMPORT_SUCCESS) {
-        if (sid->path && ctx->row_map) {
-            GtkWidget *row = g_hash_table_lookup(ctx->row_map, sid->path);
-            if (row) {
-                adw_action_row_set_subtitle(ADW_ACTION_ROW(row), "Copied. Waiting to load\xe2\x80\xa6");
-                GtkWidget *row_spinner = g_object_get_data(G_OBJECT(row), "scan-row-spinner");
-                if (row_spinner) gtk_spinner_stop(GTK_SPINNER(row_spinner));
-            }
+    } else if (sid->event_type == SCAN_EVENT_LOAD_SUCCESS || sid->event_type == SCAN_EVENT_IMPORT_SUCCESS ||
+               sid->event_type == SCAN_EVENT_LOAD_FAILURE || sid->event_type == SCAN_EVENT_IMPORT_FAILURE) {
+        gboolean ok = sid->event_type == SCAN_EVENT_LOAD_SUCCESS || sid->event_type == SCAN_EVENT_IMPORT_SUCCESS;
+        GtkWidget *row = sid->path && ctx->row_map ? g_hash_table_lookup(ctx->row_map, sid->path) : NULL;
+        if (!row && sid->path && ctx->row_map && g_str_has_suffix(sid->path, ".dsl")) {
+            /* The plain file was loaded in place of its broken .dsl.dz */
+            char *listed = g_strconcat(sid->path, ".dz", NULL);
+            row = g_hash_table_lookup(ctx->row_map, listed);
+            g_free(listed);
         }
-    } else if (sid->event_type == SCAN_EVENT_LOAD_SUCCESS || sid->event_type == DICT_LOADER_EVENT_FINISHED) {
-        /* Update row with final name and tick mark when finished. */
-        if (sid->path && ctx->row_map) {
-            GtkWidget *row = g_hash_table_lookup(ctx->row_map, sid->path);
-            if (row) {
-                if (sid->name && *sid->name) {
-                    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), sid->name);
-                }
-                adw_action_row_set_subtitle(ADW_ACTION_ROW(row), sid->path);
-
-                /* Stop and hide the per-row loading spinner */
-                GtkWidget *row_spinner = g_object_get_data(G_OBJECT(row), "scan-row-spinner");
-                if (row_spinner) {
-                    gtk_spinner_stop(GTK_SPINNER(row_spinner));
-                    gtk_widget_set_visible(row_spinner, FALSE);
-                }
-
-                GtkWidget *progress_label = g_object_get_data(G_OBJECT(row), "scan-progress-label");
-                if (progress_label) gtk_widget_set_visible(progress_label, FALSE);
-
-                if (!g_object_get_data(G_OBJECT(row), "scan-status-icon")) {
-                    GtkWidget *check = gtk_image_new_from_icon_name("object-select-symbolic");
-                    gtk_widget_add_css_class(check, "success");
-                    adw_action_row_add_suffix(ADW_ACTION_ROW(row), check);
-                    g_object_set_data(G_OBJECT(row), "scan-status-icon", check);
-                }
+        /* Files that are not listed here, or were already reported, do not count */
+        if (row && !g_object_get_data(G_OBJECT(row), "scan-status-icon")) {
+            if (sid->name && *sid->name) {
+                adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), sid->name);
             }
-        }
-        ctx->processed_count++;
-        scan_context_update_processing_status(ctx);
-        scan_context_finish_ui_if_ready(ctx);
+            adw_action_row_set_subtitle(ADW_ACTION_ROW(row),
+                sid->event_type == SCAN_EVENT_LOAD_SUCCESS ? sid->path :
+                sid->event_type == SCAN_EVENT_IMPORT_SUCCESS ? "Copied into Diction" :
+                sid->event_type == SCAN_EVENT_IMPORT_FAILURE ? "Failed to import" : "Failed to load");
 
-    } else if (sid->event_type == DICT_LOADER_EVENT_FAILED) {
-        if (sid->path && ctx->row_map) {
-            gpointer val = g_hash_table_lookup(ctx->row_map, sid->path);
-            if (val) {
-                GtkWidget *row = val;
-                if (sid->name && *sid->name) {
-                    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), sid->name);
-                }
-                adw_action_row_set_subtitle(ADW_ACTION_ROW(row), "Failed to load");
-
-                /* Stop and hide the per-row loading spinner */
-                GtkWidget *row_spinner = g_object_get_data(G_OBJECT(row), "scan-row-spinner");
-                if (row_spinner) {
-                    gtk_spinner_stop(GTK_SPINNER(row_spinner));
-                    gtk_widget_set_visible(row_spinner, FALSE);
-                }
-
-                if (!g_object_get_data(G_OBJECT(row), "scan-status-icon")) {
-                    GtkWidget *icon = gtk_image_new_from_icon_name("dialog-warning-symbolic");
-                    adw_action_row_add_suffix(ADW_ACTION_ROW(row), icon);
-                    g_object_set_data(G_OBJECT(row), "scan-status-icon", icon);
-                }
+            /* Stop and hide the per-row loading spinner */
+            GtkWidget *row_spinner = g_object_get_data(G_OBJECT(row), "scan-row-spinner");
+            if (row_spinner) {
+                gtk_spinner_stop(GTK_SPINNER(row_spinner));
+                gtk_widget_set_visible(row_spinner, FALSE);
             }
+            GtkWidget *progress_label = g_object_get_data(G_OBJECT(row), "scan-progress-label");
+            if (progress_label) gtk_widget_set_visible(progress_label, FALSE);
+
+            GtkWidget *icon = gtk_image_new_from_icon_name(ok ? "object-select-symbolic" : "dialog-warning-symbolic");
+            if (ok) gtk_widget_add_css_class(icon, "success");
+            adw_action_row_add_suffix(ADW_ACTION_ROW(row), icon);
+            g_object_set_data(G_OBJECT(row), "scan-status-icon", icon);
+
+            ctx->processed_count++;
+            if (!ok) ctx->failed_count++;
         }
-        ctx->processed_count++;
-        ctx->failed_count++;
         scan_context_update_processing_status(ctx);
         scan_context_finish_ui_if_ready(ctx);
 
@@ -1301,24 +1306,21 @@ static gboolean scan_idle_add_entry(gpointer user_data) {
     return G_SOURCE_REMOVE;
 }
 
-static void scan_worker_callback(DictEntry *entry, DictLoaderEventType event, void *user_data) {
-    ScanContext *ctx = user_data;
-    if (!entry && event != DICT_LOADER_EVENT_FAILED) return;
-
-    /* Copy name/path for main-thread UI update */
-    char *name_copy = (entry && entry->name) ? g_strdup(entry->name) : g_strdup("(Unknown)");
-    /* Use canonicalized path so progress updates match the stored key */
-    char *path_copy = (entry && entry->path) ? normalize_scan_path(entry->path) : g_strdup("");
-
+static void scan_post_event(ScanContext *ctx, const char *name, const char *path, int event_type) {
     ScanIdleData *sid = g_new0(ScanIdleData, 1);
     sid->ctx = scan_context_ref(ctx);
-    sid->name = name_copy;
-    sid->path = path_copy;
-    sid->event_type = (int)event;
+    sid->name = g_strdup(name);
+    /* The same form as progress updates use, so they find the row */
+    sid->path = path ? normalize_scan_path(path) : NULL;
+    sid->event_type = event_type;
     g_idle_add(scan_idle_add_entry, sid);
+}
+
+static void scan_worker_callback(DictEntry *entry, DictLoaderEventType event, void *user_data) {
+    scan_post_event(user_data, entry->name, entry->path, (int)event);
 
     /* Free the loaded entry (we don't keep the mmap in settings dialog) */
-    if (event == DICT_LOADER_EVENT_FINISHED && entry) {
+    if (event == DICT_LOADER_EVENT_FINISHED) {
         dict_entry_unref(entry);
     }
 }
@@ -1326,60 +1328,31 @@ static void scan_worker_callback(DictEntry *entry, DictLoaderEventType event, vo
 static gpointer scan_thread_func(gpointer user_data) {
     ScanThreadArgs *args = user_data;
     ScanContext *ctx = args->ctx;
-
-    /* Initialize generation value used for cancellation checks */
-    ctx->generation = 1;
-    gint expected = ctx->generation;
+    const gint expected = 1; /* set when the context was made */
 
     if (args->is_import) {
         for (int i = 0; i < args->n_dirs; i++) {
-            if (g_atomic_int_get(&ctx->generation) != expected) break;
-            const char *path = args->dirs[i];
-            
-            ScanIdleData *sid = g_new0(ScanIdleData, 1);
-            sid->ctx = scan_context_ref(ctx);
-            sid->path = normalize_scan_path(path);
-            sid->event_type = SCAN_EVENT_IMPORT_START;
-            g_idle_add(scan_idle_add_entry, sid);
-
-            if (settings_import_dictionary(ctx->data->settings, path)) {
-                sid = g_new0(ScanIdleData, 1);
-                sid->ctx = scan_context_ref(ctx);
-                sid->path = normalize_scan_path(path);
-                sid->event_type = SCAN_EVENT_IMPORT_SUCCESS;
-                g_idle_add(scan_idle_add_entry, sid);
-            } else {
-                sid = g_new0(ScanIdleData, 1);
-                sid->ctx = scan_context_ref(ctx);
-                sid->path = normalize_scan_path(path);
-                sid->event_type = SCAN_EVENT_IMPORT_FAILURE;
-                g_idle_add(scan_idle_add_entry, sid);
-            }
+            char *name = g_path_get_basename(args->dirs[i]);
+            scan_post_event(ctx, name, args->dirs[i], SCAN_EVENT_DISCOVERED);
+            g_free(name);
         }
+        for (int i = 0; i < args->n_dirs; i++) {
+            if (g_atomic_int_get(&ctx->generation) != expected) break;
+            scan_post_event(ctx, NULL, args->dirs[i], SCAN_EVENT_IMPORT_START);
+            gboolean ok = settings_import_dictionary(args->settings, args->dirs[i]);
+            scan_post_event(ctx, NULL, args->dirs[i],
+                            ok ? SCAN_EVENT_IMPORT_SUCCESS : SCAN_EVENT_IMPORT_FAILURE);
+        }
+    } else {
+        dict_loader_scan_paths_streaming(args->dirs, args->n_dirs, scan_worker_callback, ctx,
+                                         &ctx->generation, expected);
     }
 
-    /* Update status label on main thread */
-    ScanIdleData *st = g_new0(ScanIdleData, 1);
-    st->ctx = scan_context_ref(ctx);
-    st->name = g_strdup("Scanning...");
-    st->path = g_strdup("");
-    st->event_type = (int)DICT_LOADER_EVENT_STARTED;
-    g_idle_add(scan_idle_add_entry, st);
-
-    dict_loader_scan_paths_streaming(args->dirs, args->n_dirs, scan_worker_callback, ctx, &ctx->generation, expected, NULL);
-
     /* Signal completion */
-    ScanIdleData *done = g_new0(ScanIdleData, 1);
-    done->ctx = scan_context_ref(ctx);
-    done->name = g_strdup("done");
-    done->path = g_strdup("");
-    done->event_type = -1;
-    g_idle_add(scan_idle_add_entry, done);
+    scan_post_event(ctx, NULL, NULL, -1);
 
     /* Free thread args */
-    for (int i = 0; i < args->n_dirs; i++)
-        g_free(args->dirs[i]);
-    g_free(args->dirs);
+    g_strfreev(args->dirs);
     g_free(args);
     scan_context_unref(ctx);
     return NULL;
@@ -1484,6 +1457,10 @@ static void show_scan_dialog_for_paths(SettingsDialogData *data, char **paths, i
     ctx->found_count = 0;
     ctx->total_dirs = n_paths;
     ctx->call_reload = call_reload;
+    ctx->is_import = is_import;
+    ctx->reload_callback = data->reload_callback;
+    ctx->reload_user_data = data->user_data;
+    ctx->generation = 1;
     ctx->ref_count = 1;
 
     g_signal_connect(cancel_btn, "clicked", G_CALLBACK(on_scan_cancel_clicked), ctx);
@@ -1520,6 +1497,7 @@ static void show_scan_dialog_for_paths(SettingsDialogData *data, char **paths, i
     /* Start scanning thread */
     ScanThreadArgs *args = g_new0(ScanThreadArgs, 1);
     args->ctx = ctx;
+    args->settings = data->settings;
     args->n_dirs = n_paths;
     args->is_import = is_import;
     args->dirs = g_new0(char *, n_paths + 1);
@@ -1689,17 +1667,10 @@ static void import_row_data_destroy(gpointer data, GClosure *closure) {
 static void on_import_row_clicked(GtkButton *btn, ImportRowData *d) {
     (void)btn;
     if (!d || !d->path || !settings_dialog_is_active(d->data)) return;
-    if (settings_import_dictionary(d->data->settings, d->path)) {
-        update_dict_list(d->data);
-        char *name = g_path_get_basename(d->path);
-        char *message = g_strdup_printf("Imported dictionary: %s", name);
-        present_dictionary_feedback(d->data, 0, 1, 0, message);
-        g_free(message);
-        g_free(name);
-        if (d->data->reload_callback) d->data->reload_callback(d->data->user_data);
-    } else {
-        g_printerr("Import failed for %s\n", d->path);
-    }
+    /* Copying can take a while, so show the progress instead of freezing */
+    char **paths = g_new0(char *, 2);
+    paths[0] = g_strdup(d->path);
+    show_scan_dialog_for_paths(d->data, paths, 1, FALSE, TRUE);
 }
 
 static void dict_move_data_free(DictMoveData *d) {
@@ -1716,9 +1687,28 @@ static void on_move_dictionary(GtkButton *btn, DictMoveData *d) {
     const char *id = d->data->selected_dict_id;
     if (!id) return;
     settings_move_dictionary(d->data->settings, id, d->direction);
+    settings_save(d->data->settings);
     if (d->data->soft_reload_callback) d->data->soft_reload_callback(d->data->user_data);
     update_dict_list(d->data);
     refresh_move_buttons(d->data);
+}
+
+static void set_dictionary_file_filter(GtkFileDialog *chooser) {
+    static const char *const suffixes[] = {
+        "dsl", "dsl.dz", "ifo", "mdx", "bgl", "slob", "zim", "zimaa",
+        "xdxf", "xdxf.dz", "xdxf.zip", "tar.bz2", "tar.gz", "tar.xz", "tgz",
+        "dct", "index", "wiki"
+    };
+    GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+    GtkFileFilter *filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "Dictionary Files");
+    for (gsize i = 0; i < G_N_ELEMENTS(suffixes); i++) {
+        gtk_file_filter_add_suffix(filter, suffixes[i]); /* ignores case */
+    }
+    g_list_store_append(filters, filter);
+    gtk_file_dialog_set_filters(chooser, G_LIST_MODEL(filters));
+    g_object_unref(filters);
+    g_object_unref(filter);
 }
 
 static void on_add_dictionary_file_response(GObject *source, GAsyncResult *result, gpointer user_data) {
@@ -1726,6 +1716,7 @@ static void on_add_dictionary_file_response(GObject *source, GAsyncResult *resul
     SettingsDialogData *data = user_data;
     if (!settings_dialog_is_active(data)) {
         g_object_unref(chooser);
+        settings_dialog_release(data);
         return;
     }
     GError *error = NULL;
@@ -1734,22 +1725,30 @@ static void on_add_dictionary_file_response(GObject *source, GAsyncResult *resul
         guint n = g_list_model_get_n_items(files);
         if (n > 0) {
             char **paths = g_new0(char *, n + 1);
+            int n_paths = 0;
             for (guint i = 0; i < n; i++) {
-                GObject *obj = g_list_model_get_item(files, i);
-                paths[i] = g_file_get_path(G_FILE(obj));
-                char *name = settings_resolve_dictionary_name(paths[i]);
-                settings_add_dictionary(data->settings, name, paths[i]);
-                g_free(name);
-                g_object_unref(obj);
+                GFile *file = g_list_model_get_item(files, i);
+                char *path = g_file_get_path(file);
+                if (path) {
+                    /* Opening it may take minutes; the loader finds the real name */
+                    char *name = settings_fallback_dictionary_name(path);
+                    settings_add_dictionary(data->settings, name, path);
+                    g_free(name);
+                    paths[n_paths++] = path;
+                }
+                g_object_unref(file);
             }
+            settings_save(data->settings);
+            present_dictionary_feedback(data, (guint)n_paths, 0, 0, "Added dictionaries");
             force_next_dictionary_directory_rescan();
-            show_scan_dialog_for_paths(data, paths, n, FALSE, FALSE);
+            show_scan_dialog_for_paths(data, paths, n_paths, FALSE, FALSE);
         }
         g_object_unref(files);
     } else if (error) {
         g_error_free(error);
     }
     g_object_unref(chooser);
+    settings_dialog_release(data);
 }
 
 static void on_add_dictionary_file(GtkButton *btn, SettingsDialogData *data) {
@@ -1757,32 +1756,10 @@ static void on_add_dictionary_file(GtkButton *btn, SettingsDialogData *data) {
     GtkFileDialog *chooser = gtk_file_dialog_new();
     gtk_file_dialog_set_title(chooser, "Select Dictionary File");
 
-    GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
-    GtkFileFilter *filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, "Dictionary Files");
-    gtk_file_filter_add_pattern(filter, "*.dsl");
-    gtk_file_filter_add_pattern(filter, "*.dsl.dz");
-    gtk_file_filter_add_pattern(filter, "*.ifo");
-    gtk_file_filter_add_pattern(filter, "*.mdx");
-    gtk_file_filter_add_pattern(filter, "*.bgl");
-    gtk_file_filter_add_pattern(filter, "*.slob");
-    gtk_file_filter_add_pattern(filter, "*.tar.bz2");
-    gtk_file_filter_add_pattern(filter, "*.tar.gz");
-    gtk_file_filter_add_pattern(filter, "*.tar.xz");
-    gtk_file_filter_add_pattern(filter, "*.tgz");
-    gtk_file_filter_add_pattern(filter, "*.xdxf");
-    gtk_file_filter_add_pattern(filter, "*.xdxf.dz");
-    gtk_file_filter_add_pattern(filter, "*.zip");
-    gtk_file_filter_add_pattern(filter, "*.dct");
-    gtk_file_filter_add_pattern(filter, "*.index");
-
-    g_list_store_append(filters, filter);
-    gtk_file_dialog_set_filters(chooser, G_LIST_MODEL(filters));
-    g_object_unref(filters);
-    g_object_unref(filter);
+    set_dictionary_file_filter(chooser);
 
     gtk_file_dialog_open_multiple(chooser, data->parent_window, NULL,
-        on_add_dictionary_file_response, data);
+        on_add_dictionary_file_response, settings_dialog_hold(data));
 }
 
 static void on_import_dictionary_files_response(GObject *source, GAsyncResult *result, gpointer user_data) {
@@ -1790,6 +1767,7 @@ static void on_import_dictionary_files_response(GObject *source, GAsyncResult *r
     SettingsDialogData *data = user_data;
     if (!settings_dialog_is_active(data)) {
         g_object_unref(chooser);
+        settings_dialog_release(data);
         return;
     }
     GError *error = NULL;
@@ -1798,18 +1776,21 @@ static void on_import_dictionary_files_response(GObject *source, GAsyncResult *r
         guint n = g_list_model_get_n_items(files);
         if (n > 0) {
             char **paths = g_new0(char *, n + 1);
+            int n_paths = 0;
             for (guint i = 0; i < n; i++) {
-                GObject *obj = g_list_model_get_item(files, i);
-                paths[i] = g_file_get_path(G_FILE(obj));
-                g_object_unref(obj);
+                GFile *file = g_list_model_get_item(files, i);
+                char *path = g_file_get_path(file);
+                if (path) paths[n_paths++] = path;
+                g_object_unref(file);
             }
-            show_scan_dialog_for_paths(data, paths, n, TRUE, TRUE);
+            show_scan_dialog_for_paths(data, paths, n_paths, FALSE, TRUE);
         }
         g_object_unref(files);
     } else if (error) {
         g_error_free(error);
     }
     g_object_unref(chooser);
+    settings_dialog_release(data);
 }
 
 static void on_import_dictionary_files(GtkButton *btn, SettingsDialogData *data) {
@@ -1817,32 +1798,10 @@ static void on_import_dictionary_files(GtkButton *btn, SettingsDialogData *data)
     GtkFileDialog *chooser = gtk_file_dialog_new();
     gtk_file_dialog_set_title(chooser, "Import Dictionary Files");
 
-    GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
-    GtkFileFilter *filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, "Dictionary Files");
-    gtk_file_filter_add_pattern(filter, "*.dsl");
-    gtk_file_filter_add_pattern(filter, "*.dsl.dz");
-    gtk_file_filter_add_pattern(filter, "*.ifo");
-    gtk_file_filter_add_pattern(filter, "*.mdx");
-    gtk_file_filter_add_pattern(filter, "*.bgl");
-    gtk_file_filter_add_pattern(filter, "*.slob");
-    gtk_file_filter_add_pattern(filter, "*.tar.bz2");
-    gtk_file_filter_add_pattern(filter, "*.tar.gz");
-    gtk_file_filter_add_pattern(filter, "*.tar.xz");
-    gtk_file_filter_add_pattern(filter, "*.tgz");
-    gtk_file_filter_add_pattern(filter, "*.xdxf");
-    gtk_file_filter_add_pattern(filter, "*.xdxf.dz");
-    gtk_file_filter_add_pattern(filter, "*.zip");
-    gtk_file_filter_add_pattern(filter, "*.dct");
-    gtk_file_filter_add_pattern(filter, "*.index");
-
-    g_list_store_append(filters, filter);
-    gtk_file_dialog_set_filters(chooser, G_LIST_MODEL(filters));
-    g_object_unref(filters);
-    g_object_unref(filter);
+    set_dictionary_file_filter(chooser);
 
     gtk_file_dialog_open_multiple(chooser, data->parent_window, NULL,
-        on_import_dictionary_files_response, data);
+        on_import_dictionary_files_response, settings_dialog_hold(data));
 }
 
 /* Remove dictionary — holds only id string, not a raw cfg* pointer */
@@ -1900,7 +1859,7 @@ static void on_remove_dictionary_clicked(GtkButton *btn, DictRemoveData *d) {
     }
     g_free(dict_name);
     if (d->data->reload_callback) d->data->reload_callback(d->data->user_data);
-    g_idle_add(on_remove_dictionary_idle, d->data);
+    settings_dialog_idle_add(on_remove_dictionary_idle, d->data);
 }
 
 /* Switch — holds only cfg pointer; we save settings immediately on toggle */
@@ -2013,7 +1972,9 @@ static void on_remove_group_clicked(GtkButton *btn, GroupRemoveData *d) {
         return;
     }
     settings_remove_group(d->data->settings, d->id);
-    g_idle_add(on_remove_group_idle, d->data);
+    settings_save(d->data->settings);
+    if (d->data->soft_reload_callback) d->data->soft_reload_callback(d->data->user_data);
+    settings_dialog_idle_add(on_remove_group_idle, d->data);
 }
 
 static void on_create_group_response(AdwAlertDialog *dialog, const char *response, GtkEntry *entry) {
@@ -2032,7 +1993,8 @@ static void on_create_group_response(AdwAlertDialog *dialog, const char *respons
             while (g_hash_table_iter_next(&iter, &key, NULL))
                 g_ptr_array_add(ids, key);
             settings_create_group(data->settings, name, ids);
-            g_ptr_array_free(ids, FALSE);
+            settings_save(data->settings);
+            g_ptr_array_free(ids, TRUE);
             g_hash_table_remove_all(data->group_selection_ids);
             if (data->soft_reload_callback) data->soft_reload_callback(data->user_data);
             update_group_list(data);
@@ -2161,6 +2123,16 @@ static void update_dict_list(SettingsDialogData *data) {
 
     if (!settings_dialog_is_active(data)) {
         return;
+    }
+
+    /* Forget ticks of dictionaries that are gone */
+    GHashTableIter tick_iter;
+    gpointer ticked_id = NULL;
+    g_hash_table_iter_init(&tick_iter, data->group_selection_ids);
+    while (g_hash_table_iter_next(&tick_iter, &ticked_id, NULL)) {
+        if (!settings_find_dictionary_by_id(data->settings, ticked_id)) {
+            g_hash_table_iter_remove(&tick_iter);
+        }
     }
 
     previous_selection = g_strdup(data->selected_dict_id);
@@ -2349,7 +2321,8 @@ static void on_font_family_row_changed(AdwComboRow *row, GParamSpec *pspec, Sett
     GtkStringList *model = GTK_STRING_LIST(adw_combo_row_get_model(row));
     guint idx = adw_combo_row_get_selected(row);
     const char *text = gtk_string_list_get_string(model, idx);
-    
+    if (!text) return;
+
     g_free(data->settings->font_family);
     data->settings->font_family = g_strdup(text);
     settings_save(data->settings);
@@ -2358,7 +2331,8 @@ static void on_font_family_row_changed(AdwComboRow *row, GParamSpec *pspec, Sett
 }
 
 
-static void on_font_size_changed(AdwSpinRow *spin, SettingsDialogData *data) {
+static void on_font_size_changed(AdwSpinRow *spin, GParamSpec *pspec, SettingsDialogData *data) {
+    (void)pspec;
     int val = (int)adw_spin_row_get_value(spin);
     if (val < 8)  val = 8;
     if (val > 48) val = 48;
@@ -2457,10 +2431,14 @@ static void on_register_gnome_shortcut_clicked(GtkButton *btn, SettingsDialogDat
         if (exe_path) {
             if (g_str_has_prefix(exe_path, "/var/usrlocal/")) {
                 char *clean_path = g_strdup_printf("/usr/local/%s", exe_path + 14);
-                exec_cmd = g_strdup_printf("%s --scan", clean_path);
+                char *quoted = g_shell_quote(clean_path);
+                exec_cmd = g_strdup_printf("%s --scan", quoted);
+                g_free(quoted);
                 g_free(clean_path);
             } else {
-                exec_cmd = g_strdup_printf("%s --scan", exe_path);
+                char *quoted = g_shell_quote(exe_path);
+                exec_cmd = g_strdup_printf("%s --scan", quoted);
+                g_free(quoted);
             }
             g_free(exe_path);
         } else {
@@ -2713,7 +2691,7 @@ GtkWidget* settings_dialog_new(GtkWindow *parent, AppSettings *settings,
 
     /* Build string list and find current setting index */
     GtkStringList *font_model = gtk_string_list_new(NULL);
-    int font_idx = 0;
+    int font_idx = -1;
     for (int i = 0; i < n_families; i++) {
         const char *fname = pango_font_family_get_name(families[i]);
         gtk_string_list_append(font_model, fname);
@@ -2721,6 +2699,14 @@ GtkWidget* settings_dialog_new(GtkWindow *parent, AppSettings *settings,
             font_idx = i;
     }
     g_free(families);
+    if (font_idx < 0) {
+        /* A generic name such as the default "sans-serif", or a removed font */
+        const char *current[] = {
+            settings->font_family && *settings->font_family ? settings->font_family : "sans-serif", NULL
+        };
+        gtk_string_list_splice(font_model, 0, 0, current);
+        font_idx = 0;
+    }
 
     adw_combo_row_set_model(font_family_row, G_LIST_MODEL(font_model));
     g_object_unref(font_model);
@@ -2735,7 +2721,7 @@ GtkWidget* settings_dialog_new(GtkWindow *parent, AppSettings *settings,
     AdwSpinRow *font_size_row = ADW_SPIN_ROW(adw_spin_row_new(size_adj, 1, 0));
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(font_size_row), "Font Size");
     adw_action_row_set_subtitle(ADW_ACTION_ROW(font_size_row), "Size in pixels (8 – 48)");
-    g_signal_connect(font_size_row, "changed", G_CALLBACK(on_font_size_changed), data);
+    g_signal_connect(font_size_row, "notify::value", G_CALLBACK(on_font_size_changed), data);
     adw_preferences_group_add(font_group, GTK_WIDGET(font_size_row));
 
     /* ============================================================

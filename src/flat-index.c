@@ -143,7 +143,8 @@ bool flat_index_key_has_prefix(const char *raw, size_t raw_len, const char *pref
     size_t key_len = 0, prefix_len = 0;
     char *key = build_norm_key(raw, raw_len, &key_len);
     char *norm_prefix = build_norm_key(prefix, strlen(prefix), &prefix_len);
-    bool match = key_len >= prefix_len && memcmp(key, norm_prefix, prefix_len) == 0;
+    /* Without letters nothing is left to compare; only equal keys belong together */
+    bool match = (prefix_len > 0 || key_len == 0) && key_len >= prefix_len && memcmp(key, norm_prefix, prefix_len) == 0;
     g_free(key);
     g_free(norm_prefix);
     return match;

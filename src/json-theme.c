@@ -202,13 +202,13 @@ static void parse_token_colors(JsonArray *token_colors, JsonTheme *theme) {
             json_object_get_member(rule, "scope") : NULL;
         if (!scope_node) continue;
 
-        GPtrArray *scopes = g_ptr_array_new();
+        GPtrArray *scopes = g_ptr_array_new_with_free_func(g_free);
         if (JSON_NODE_HOLDS_ARRAY(scope_node)) {
             JsonArray *arr = json_node_get_array(scope_node);
             guint sn = json_array_get_length(arr);
             for (guint si = 0; si < sn; si++) {
                 const char *s = json_array_get_string_element(arr, si);
-                if (s) g_ptr_array_add(scopes, (gpointer)s);
+                if (s) g_ptr_array_add(scopes, g_strdup(s));
             }
         } else if (JSON_NODE_HOLDS_VALUE(scope_node)) {
             const char *s = json_node_get_string(scope_node);
@@ -262,15 +262,14 @@ static JsonTheme *load_theme_from_json(const char *path) {
 
     JsonObject *obj = json_node_get_object(root);
     const char *name = json_object_get_string_safe(obj, "name");
-    if (!name) {
-        char *basename = g_path_get_basename(path);
-        char *dotpos = strrchr(basename, '.');
-        if (dotpos) *dotpos = '\0';
-        name = basename;
-    }
-
     JsonTheme *theme = g_new0(JsonTheme, 1);
-    theme->name = g_strdup(name);
+    if (name) {
+        theme->name = g_strdup(name);
+    } else {
+        theme->name = g_path_get_basename(path);
+        char *dotpos = strrchr(theme->name, '.');
+        if (dotpos) *dotpos = '\0';
+    }
 
     if (json_object_has_member(obj, "colors")) {
         JsonObject *colors = json_object_get_object_member(obj, "colors");
